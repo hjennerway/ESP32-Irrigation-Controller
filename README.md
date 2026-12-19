@@ -7,107 +7,168 @@
 
 # 🌱 ESP32 Irrigation: 1–16 Zone irrigation control
 
-A flexible, locally controlled irrigation system for **1–16 solenoid valves**. It combines per-zone scheduling, weather-aware delays, optional tank/mains switching, sensor support, MQTT, and a responsive web dashboard.
+A flexible, locally controlled irrigation system for **1–16 solenoid valves**. It combines per-zone scheduling, optional weather-aware delays, optional tank/mains switching, sensor support, MQTT, and a responsive web dashboard.
 
 Schedules run on the controller, so watering continues even when the internet is unavailable.
 
 ## 🚀 Install from your browser
 
-No Arduino IDE is required. Connect the ESP32 by USB and open the:
+No Arduino IDE is required. Connect the ESP32 by USB and open:
 
-### 👉 [ESP32 Irrigation Web Flasher](https://numerik11.github.io/ESP32-Irrigation-Controller/web-flasher/)
-After flashing:
+[![Install Firmware Online](https://img.shields.io/badge/⚡_Install_Firmware-2ea44f?style=for-the-badge)](https://numerik11.github.io/ESP32-Irrigation-Controller/web-flasher/) [![Android App](https://img.shields.io/badge/📱_Android_App-3ddc84?style=for-the-badge)](https://github.com/numerik11/ESP32-Irrigation-Controller/releases/tag/AndroidAPK)
 
-1. Connect to the **ESPIrrigationAP** Wi-Fi network.
-2. Open `http://192.168.4.1` and enter your Wi-Fi details.
-3. Wait for the controller to restart.
-4. Open `http://espirrigation.local` or use the IP address assigned by your router.
-5. Configure the zones, GPIO pins, weather location, and schedules.
-6. Manually test every output before enabling automatic watering.
+## What can it do?
 
-## 📸 Interface
+- Set watering days and up to **two start times per zone**.
+- Start, stop or pause watering from your browser.
+- Adjust watering for temperature and optional soil-moisture readings.
+- Delay watering during rain, strong winds or selected no-watering times.
+- Monitor an optional rainwater tank and switch between tank and mains water.
+- Connect to **Home Assistant using MQTT**.
+- Support optional displays and firmware updates over Wi-Fi.
+
+Schedules run on the controller without internet once programed.
+
+## Using the controller
 
 ### Dashboard
 
-See controller status, active and upcoming zones, progress, weather, tank level, water source, and delay reasons at a glance.
+See which zones are running, what is scheduled next, current weather, tank reserve, the global runtime factor and any watering delays. Start or stop watering from here.
 
-<p align="center">
-<img width="862" height="899" alt="image" src="https://github.com/user-attachments/assets/cf75fb58-65f0-445e-abe4-f65609e4c525" />
-</p>
+<img width="648" height="934" alt="image" src="https://github.com/user-attachments/assets/f4d12fca-5c51-458e-a044-fd8e81b27ed3" />
 
 ### Setup
 
-Configure zones, schedules, GPIO assignments, relay polarity, weather rules, sensors, MQTT, and displays from your browser.
+Change your watering schedules, outputs, weather rules and optional features.
 
-<p align="center">
-<img width="694" height="799" alt="image" src="https://github.com/user-attachments/assets/446509b8-eeec-40c7-93b4-62bde1730a58" />
-</p>
+![Irrigation controller setup page](https://github.com/user-attachments/assets/446509b8-eeec-40c7-93b4-62bde1730a58)
 
 ### Events
 
-Review watering and system activity, including weather-related delays, and export the log as CSV.
+Review watering activity and find out why a run was delayed or skipped. You can also download the log as a CSV file.
 
-<p align="center">
-<img width="650" height="492" alt="image" src="https://github.com/user-attachments/assets/1bc1d7e9-1449-4f20-a51b-a0eaa4b347e2" />
-</p>
+![Irrigation event log](https://github.com/user-attachments/assets/1bc1d7e9-1449-4f20-a51b-a0eaa4b347e2)
 
-## ✨ Features
+## Watering schedules
 
-- 1–16 named irrigation zones
-- Two start times per zone, with independent runtimes
-- Seven-day schedules with minute-and-second runtime control
-- Sequential or concurrent operation
-- Manual zone and master controls
-- Rain, 24-hour rainfall, cooldown, and wind delays
-- Cool, Normal, Hot, and Very Hot runtime adjustment
-- Optional soil-moisture and temperature/humidity sensors
-- Optional tank-level monitoring and automatic tank/mains selection
-- Live weather data from Open-Meteo
-- Next-event calculation, event logging, and CSV export
-- Local web dashboard, MQTT, and OTA updates
-- Optional TFT, I²C OLED, and I²C LCD displays
-- ESP32, ESP32-S3, KC868-A6, and KC868-A8 support
-- Local schedules continue without internet access
+Open **Program Watering Times** on the Home page to set each zone's watering days and **two start times**, each with its own duration.
 
-## ⏱️ Scheduling and smart watering
+<img width="777" height="846" alt="image" src="https://github.com/user-attachments/assets/b39b3732-15fb-40ca-a5df-2bc8986acbe2" />
 
-Version **3.1.1** exposes **Minimum Adjusted Runtime (minutes)** in Setup. Set it to **0** to apply the full Smart Watering reduction. Existing saved minimums are preserved during upgrades; a five-minute minimum keeps a five-minute schedule unchanged even at an 11% global factor. New configurations default to zero.
+### Smart Watering
 
-Each zone has editable days, two start times, and separate durations. **Sequential mode** runs one valve at a time and suits most systems. **Concurrent mode** can run multiple valves, but only when the transformer, relays, pipework, and water supply can handle the combined load.
+Enable **Smart Watering** in **Setup** to adjust scheduled and manual run times using weather and optional ground moisture. With it off, the programmed durations run unchanged by these rules.
 
-With latitude and longitude configured, Open-Meteo can provide temperature, apparent temperature, humidity, wind, pressure, rainfall, daily high/low, sunrise, sunset, and current conditions.
+**Temperature:** Choose the Temperature Basis: current temperature (with today's forecast maximum as a fallback), today's forecast maximum, or the midpoint of today's forecast minimum and maximum. Set the Cool, Hot and Very Hot thresholds and the percentage adjustment for each band. The Normal band has no temperature adjustment. If the selected temperature is unavailable, no temperature adjustment is applied. Temperature thresholds follow the Celsius or Fahrenheit unit selected in Setup.
 
-Scheduled watering can be blocked by:
+**Rain:** Any measured rain in the last 24 hours up to the actual-rain skip threshold applies the configured Light Rain runtime adjustment (30% shorter by default). A run is skipped when actual rainfall or the next 24-hour forecast is *above* its configured skip threshold. The forecast does not otherwise shorten the duration.
 
-- Current rain or an active physical rain sensor
-- A configured rainfall threshold
-- The after-rain cooldown period
-- Excessive wind
-- Master OFF or system pause
+**Ground moisture:** Enable the moisture input and choose a physical probe or Open-Meteo surface soil moisture. Open-Meteo's 0-1 cm water-volume reading is converted to wetness: 1% volume = 0% wet, 8% = 5%, 18% = 25%, 23% = 50%, and 36% = 100%. Values between those points are scaled smoothly. The raw volume and calculated wetness are both shown in Setup.
 
-Manual watering remains available where permitted. Optional temperature and moisture rules can also adjust runtimes for current conditions.
+**Moisture runtime adjustment:** Dry Soil Extra Runtime adds up to 30% by default at 0% wet and fades to zero by 25% wet. The bonus can be set from 0% to 100%. Wetter soil progressively shortens the weather-adjusted runtime; with the default 60% wet skip level, 50% wet keeps about half the runtime, and 60% wet or higher skips the run. This skip level starts at about 26% Open-Meteo water volume, preserving the previous trigger point. An unavailable reading leaves runtime unchanged. Dry and hot increases combine, but the final duration cannot exceed twice the programmed time.
 
-## No-watering periods
+For example, a 10-minute run with the default 20% Hot increase and 5% wet soil runs for about 14 minutes 53 seconds when rain rules do not apply. The same reading previously reached the 20-minute cap with a 100% dry-soil bonus; version 3.3.5 reduces the default bonus to 30%.
 
-In Setup, select **No-Watering Periods** to configure up to three optional periods. Select days, set start and end times, enable the period, and save changes. For weekends from 11 am to 5 pm, select Saturday and Sunday and enter `11:00` and `17:00`. 
+**Zone adjustments:** Each zone can use the global temperature percentages, opt out of runtime adjustments, or set custom Cool, Hot and Very Hot percentages. The rain and wet-soil skip limits still protect zones that opt out. **Minimum Adjusted Runtime** prevents shortening below the selected number of minutes, without lengthening a shorter programmed run. Set it to **0** to allow the full reduction. A skipped run stays skipped regardless of the minimum.
 
-Periods use controller local time, include the start, and exclude the end. Equal start/end times block the whole selected day. Automatic runs stop during these periods, and scheduled or queued runs are cancelled rather than postponed until the period ends. 
+**Run Time 2 temperature rule (v3.3.6):** Turn on this option in Smart Watering and set a threshold to allow the second scheduled start only when the selected Temperature Basis is *above* it. An unavailable temperature skips that second start. When it runs, Run Time 2 uses its saved duration exactly; rain and wet-soil skip rules still apply. The rule applies to every zone with Start 2 enabled. The first scheduled start and manual watering are unaffected. Turning Smart Watering off also disables this temperature rule.
 
-## 💧 Tank and mains control
+### Weather delays
 
-An optional level sensor can help select between a rainwater tank and mains supply. Available modes include **Auto: Tank**, **Auto: Mains**, **Force Tank**, and **Force Mains**.
+Enter your latitude and longitude to enable online weather information. You can configure delays for rain, recent rainfall, after-rain cooldown and strong winds.
 
-## Today's schedule in a dashboard (Home Assistant Setup)
+Check the **Dashboard** or **Events** to see why watering has been delayed.
 
-Open `http://espirrigation.local/schedule-html` (or use the controller's IP address) for a compact, read-only page that can be embedded in an iframe. It lists all zones scheduled on the controller's current local day, including earlier starts, using the saved zone names and both enabled start times. Empty names fall back to the zone number.
+### No-watering periods
 
-Each zone shows up to two enabled start/end ranges in chronological order, for example `11:30 - 12:00` and `17:30 - 18:00`. Enable the second start in the zone's schedule to show both runs. The compact page omits the explanatory footer.
+Under **Setup → No-Watering Periods**, add up to three times when automatic watering is blocked.
 
-For custom styling, open **Setup → Schedule HTML Styles** and enter CSS in the Custom CSS box. The saved rules are added after the built-in styles in the `/schedule-html` page header, so they can override the defaults. The page exposes `.schedule-page`, `.schedule-content`, `.schedule-heading`, `.schedule-date`, `.schedule-table`, `.schedule-columns`, `.schedule-zone`, `.schedule-zone-name`, `.schedule-times`, `.schedule-time`, and `.schedule-status`. CSS in a parent dashboard does not cross into an iframe.
+For example, block watering on weekends from **11:00 am to 5:00 pm**. Overnight periods are also supported.
 
-The page refreshes every 60 seconds and follows the browser's light/dark preference. End times use current Smart Watering durations, with zero-duration adjustments marked as skipped. Times are estimates rather than run history: rain, wind, pauses and other delays can change actual watering. An end after midnight includes its date. An unsynchronized controller shows a waiting message.
+Automatic watering stops during these periods, and affected runs are cancelled. Manual watering remains available.
 
-For a Home Assistant [Webpage card](https://www.home-assistant.io/dashboards/iframe/):
+## Optional tank and mains control
+
+Connect a compatible tank-level sensor to monitor your water supply. With the required valve outputs, the controller can select tank or mains water automatically, or let you choose manually.
+
+Use the **tank calibration page** to set the sensor’s empty and full readings.
+
+## Getting started
+
+### 1. Install the firmware
+
+Connect your board to your computer by USB and open the **[Web Flasher](https://numerik11.github.io/ESP32-Irrigation-Controller/web-flasher/)**.
+
+Choose the firmware for your board and follow the instructions. No Arduino IDE is needed.
+
+### 2. Connect to your Wi-Fi
+
+1. Join the **ESPIrrigationAP** Wi-Fi network from your phone or computer.
+2. If it says “no internet”, choose to stay connected.
+3. Open **http://192.168.4.1**.
+4. Select your home Wi-Fi and enter its password.
+5. Once setup finishes, reconnect your phone or computer to your home Wi-Fi.
+
+The address `192.168.4.1` is only used during setup.
+
+### 3. Open the controller
+
+Use the **[Android app](https://github.com/numerik11/ESP32-Irrigation-Controller/releases/tag/AndroidAPK)** or open **http://espirrigation.local** while connected to the same network.
+
+If that address does not work, use the controller’s IP address from the app or your router’s connected-device list.
+
+### 4. Set up your zones
+
+Open **Setup** and enter:
+
+- Your zone names, output pins and relay polarity.
+- Your timezone and correct local time.
+- Watering days, start times and durations.
+- Any optional weather, sensor, tank or display settings.
+
+**Save your settings and manually test each valve before enabling automatic watering.**
+
+## Hardware and wiring
+
+Choose firmware that matches your hardware. Options include:
+
+| Hardware | Use |
+| --- | --- |
+| ESP32 / ESP32-S3 | Standard controller |
+| ESP32 with TFT or OLED | Controller with a local display |
+| KC868-A6 / A8 | Controller with built-in relays |
+| ESP8266 with I²C LCD | Separate lightweight firmware |
+
+You will also need suitable relays, irrigation valves, a valve-rated power supply, wiring and a protective enclosure.
+
+### Wiring example
+
+Check all connections against your board and components before applying power.
+
+![ESP32 irrigation controller wiring diagram](https://github.com/user-attachments/assets/df3b2d56-5021-43df-a429-55fd85ebc625)
+
+### ESP32-S3 with six relays and 24 V AC valves
+
+![ESP32-S3 six-zone wiring example](https://github.com/user-attachments/assets/f9d2c234-1e8a-4ff2-8e8d-51a5bdf73905)
+
+### Optional TFT display
+
+![TFT controller status display](https://github.com/user-attachments/assets/42fbe90b-aeb4-48c1-9cfa-cd5753487815)
+
+### Wiring essentials
+
+- Match the power supply’s voltage and AC/DC type to your valves.
+- Never apply more than **3.3 V** to an ESP32 GPIO.
+- Set relay polarity to match your module: **active HIGH** or **active LOW**.
+- Use suitable surge protection: a flyback diode for DC valves or a rated MOV/RC snubber for AC valves. Never place a flyback diode across an AC valve.
+- Keep valve wiring separate from sensor wiring.
+- Protect mains connections and use a qualified person where required.
+
+## Home Assistant
+
+Enable **MQTT** in Setup and enter your broker details. The controller supports Home Assistant discovery for zone switches and selected status sensors.
+
+To display today’s planned watering in a Home Assistant Webpage card:
 
 ```yaml
 type: iframe
@@ -115,177 +176,56 @@ url: http://espirrigation.local/schedule-html
 aspect_ratio: 60%
 ```
 
-For another dashboard:
+You can also open that address directly in your browser. Replace the hostname with the controller’s IP address if needed.
 
-```html
-<iframe src="http://espirrigation.local/schedule-html"
-        title="Today's irrigation schedule"
-        style="width:100%;height:360px;border:0"></iframe>
-```
+The schedule shows estimated watering times. Weather delays and pauses can change what actually runs. Check **Events** for watering history.
 
-The browser viewing the dashboard must be able to reach the controller. For an HTTPS dashboard, serve the controller page through an HTTPS reverse proxy; browsers block an HTTP iframe inside an HTTPS page. Keep Home Assistant's default iframe sandbox enabled.
+## Updating the firmware
 
-## 🔌 Wiring
+For installations with browser update support:
 
-### Controller wiring diagram
+1. Open **Setup → Firmware Updates** and set an OTA password of **8–64 characters**.
+2. Open `http://<controller-ip>/update`.
+3. Sign in with username **admin** and your OTA password.
+4. Select the matching **application `.bin`** file and upload it.
+5. Keep the controller powered until it finishes and restarts.
 
-<p align="center">
-<img width="1000" alt="ESP32 Irrigation Controller Wiring Diagram" src="https://github.com/user-attachments/assets/df3b2d56-5021-43df-a429-55fd85ebc625" />
-</p>
+Use an application binary, not a merged full-flash image.
 
-### ESP32-S3, six relays, and 24 V AC example
+Older installations may need a USB update first to enable Wi-Fi updates. **Back up your configuration and schedules before erasing, as erasing removes saved settings.**
 
-<p align="center">
-<img width="650" alt="ESP32-S3 6 Zone 24V AC Irrigation Controller" src="https://github.com/user-attachments/assets/f9d2c234-1e8a-4ff2-8e8d-51a5bdf73905" />
-</p>
+## Building with Arduino IDE
 
-### TFT Display
+If you prefer to compile the firmware yourself:
 
-<p align="center">
-<img width="215" height="113" alt="PXL_20260808_043755753~2" src="https://github.com/user-attachments/assets/42fbe90b-aeb4-48c1-9cfa-cd5753487815" />
-</p>
+1. Install **ESP32 by Espressif Systems** in Boards Manager.
+2. Open the [ESP32 sketch](firmware/ESP32-Irrigation/ESP32-Irrigation.ino).
+3. Select **ESP32 Dev Module** or **ESP32S3 Dev Module** for your board.
+4. Choose **Minimal SPIFFS (Large APPS with OTA)** to support Wi-Fi updates.
+5. Install the libraries required by your hardware, then compile and upload.
 
-> ⚠️ Wiring and available GPIOs vary between boards, relay modules, and irrigation systems. Confirm pin assignments, relay polarity, and voltage requirements before applying power.
+KC868 builds also require the [Kincony PCF8574 library](https://www.kincony.com/forum/attachment.php?aid=1697).
 
-## 🖥️ Supported hardware
+The [ESP8266 firmware](firmware/ESP8266-Irrigation/ESP8266-Irrigation.ino) is a separate version and uses different board settings.
 
-| Hardware | Description |
+## Troubleshooting
+
+For development checks, run `npm --prefix tests test` from the repository root.
+With Arduino CLI and the required board cores and libraries installed, run
+`.\tests\verify-ota.ps1 -Target all` to compile both ESP32 targets with OTA support.
+
+| Problem | What to check |
 | --- | --- |
-| **ESP32** | Standard development-board installation |
-| **ESP32-S3** | Newer ESP32-S3 installation |
-| **ESP32 + 240×320 SPI TFT** | Full-colour status display |
-| **ESP32 + I²C OLED** | Compact, low-pin-count display |
-| **ESP8266 + I²C LCD** | Lightweight LCD controller version |
-| **KC868-A6 / A8** | ESP32 relay controllers with screw terminals |
+| Dashboard will not open | Connect to the same Wi-Fi and try the controller’s IP address. |
+| Scheduled watering does not start | Check local time, watering days, master control, pause and weather delays. |
+| Wrong valve turns on | Check output pin assignments and relay polarity. |
+| Smart Watering does not shorten a run | Check **Minimum Adjusted Runtime**. |
+| Browser update page is unavailable | Your installation may need a USB update first. |
 
-Typical builds use an ESP32 or ESP32-S3, a 4/6/8/16-channel relay module, 1–16 irrigation valves, a suitable 12 or 24 V AC/DC supply, irrigation cable, terminal blocks, fuse protection, and a weatherproof enclosure.
+## Help and feedback
 
-Optional equipment includes tank, rain, soil-moisture, and temperature/humidity sensors; tank and mains valves; and TFT, OLED, or LCD displays. A photoresistor can switch or dim an enclosure display when the door is closed.
+Visit the [GitHub project](https://github.com/numerik11/ESP32-Irrigation-Controller) to report a bug or suggest an improvement.
 
-### GPIO and relay polarity
-
-GPIOs can be assigned to zone outputs, tank and mains valves, sensors, and displays. Outputs can be configured as **active HIGH** or **active LOW**; many ESP32 relay modules are LOW = ON. GPIO changes may require a reboot.
-
-### KC868
-
-KC868 configurations use PCF8574 I/O expanders with automatic detection, configurable polarity, and GPIO fallback where supported. Default addresses are:
-
-```text
-0x24 = Relay outputs
-0x22 = Inputs
-```
-
-Manual compilation requires the [Kincony PCF8574 library](https://www.kincony.com/forum/attachment.php?aid=1697).
-
-## 🌐 Networking and integration
-
-| Service | Address or hostname |
-| --- | --- |
-| Setup access point | `ESPIrrigationAP` |
-| Setup portal | `http://192.168.4.1` |
-| Local dashboard | `http://espirrigation.local/` |
-| OTA hostname | `ESP32-Irrigation` |
-
-MQTT supports integrations such as Home Assistant, Node-RED, custom dashboards, and other home-automation systems.
-
-When MQTT is enabled, the controller publishes retained Home Assistant discovery
-configuration after connecting to the broker. Home Assistant automatically creates
-the rainfall and cooldown sensors, master/pause/rain/wind binary sensors, and one
-switch for every configured irrigation zone. Zone switches use the controller's
-configured names and existing `espirrigation/cmd/zone/<index>` command topics.
-
-### Web endpoints
-
-| Path | Description |
-| --- | --- |
-| `/` | Main dashboard |
-| `/setup` | Controller configuration |
-| `/status` | JSON system status |
-| `/events` | Event log |
-| `/tank` | Tank sensor calibration |
-| `/update` | Password-protected browser OTA uploader |
-| `/download/events.csv` | Download event log |
-| `/i2c-test` | I²C/relay test |
-| `/stopall` | Stop all active zones |
-| `/valve/on/<z>` | Start a zone manually |
-| `/valve/off/<z>` | Stop a zone manually |
-| `/reboot` | Reboot the controller |
-
-## 🛠️ Manual installation
-
-To compile with Arduino IDE:
-
-1. Add `https://dl.espressif.com/dl/package_esp32_index.json` to **Additional Boards Manager URLs**.
-2. Install **ESP32 by Espressif Systems**.
-3. Select **ESP32 Dev Module** or **ESP32S3 Dev Module**, as appropriate.
-4. Select **Minimal SPIFFS (Large APPS with OTA)** so the firmware has enough program space while retaining two OTA application slots.
-
-> Do not select **Huge APP** or **No OTA** if you intend to update firmware over the network; those layouts normally provide only one application slot.
-
-### Browser OTA (ArduinoOTA alternative)
-
-The firmware also provides an HTTP updater, so Arduino IDE network discovery and
-the ArduinoOTA protocol are not required:
-
-1. In **Setup → Firmware Updates**, save an OTA password of 8–64 characters.
-2. Compile with **Minimal SPIFFS (Large APPS with OTA)** and use **Sketch → Export Compiled Binary**.
-3. Open `http://<controller-ip>/update` in a browser.
-4. Sign in with username `admin` and the OTA password, select the application `.bin`, and install it.
-
-The controller stops active valves before writing, validates the image, switches
-the boot slot only after a complete upload, and then restarts. Keep the controller
-powered throughout the update. The password also secures ArduinoOTA and access to
-the downloaded configuration file; it is stored locally in the controller's
-configuration just like the MQTT password.
-
-An existing installation can use this route only after firmware containing the
-route has been installed. In particular, an older ESP32 image using a single-app
-partition cannot convert itself to an OTA layout. Flash the full Minimal SPIFFS
-image once over USB/Web Serial (erasing the device so the partition table is
-replaced); subsequent application updates can use `/update`. ArduinoOTA remains
-available as a fallback when it works on the local network.
-
-
-### Faster OTA build verification on Windows
-
-The PowerShell helper builds with Minimal SPIFFS and keeps Arduino's normal
-persistent compilation cache enabled:
-
-```powershell
-.\tests\verify-ota.ps1
-```
-
-The default checks the ESP32 Dev Module. Use `-Target esp32s3` for the S3 or
-`-Target all` before publishing both images. The first build can take several
-minutes; later builds with the same board core and partition setting reuse the
-cache and should be substantially faster.
-
-## ⚠️ Electrical safety
-
-- Use a transformer or power supply that matches the valve rating and can support every valve that may run concurrently.
-- Never apply more than **3.3 V** directly to an ESP32 GPIO. Use a voltage divider, level converter, or suitable signal-conditioning circuit for 5 V, 10 V, or 0–10 V sensor outputs.
-- Solenoids are inductive loads. Use a correctly oriented flyback diode for DC valves. For AC valves, use an appropriately rated MOV or RC snubber—not a DC flyback diode.
-- Keep solenoid wiring away from ESP32 and sensor wiring to reduce resets, interference, and electrical noise.
-- Enclose, insulate, and protect any mains wiring according to local requirements. Keep it physically separated from low-voltage wiring and use a qualified person where required.
-
-## 🛠️ Troubleshooting
-
-| Problem | Checks |
-| --- | --- |
-| ESP32 resets when a valve switches | Check suppression, supply capacity, grounding, relay ratings, and cable separation. |
-| Relay operates backwards | Change the output polarity in **Setup**. |
-| `espirrigation.local` does not open | Use the IP address shown in your router's connected-device list. |
-| Weather does not update | Check internet access, latitude, longitude, timezone, and DNS. Local schedules still operate. |
-| Wrong valve activates | Check zone numbering, GPIO assignments, relay wiring, and HIGH/LOW polarity. |
-
-## 🔗 Links
-
-- [Web Flasher](https://numerik11.github.io/ESP32-Irrigation-Controller/web-flasher/)
-- [GitHub repository](https://github.com/numerik11/ESP32-Irrigation-Controller)
-
-If this project helps you, consider giving it a ⭐ on GitHub. Bug reports, testing, and suggestions are welcome.
+If you find the controller useful, consider giving the project a star.
 
 Beau
-
-
-

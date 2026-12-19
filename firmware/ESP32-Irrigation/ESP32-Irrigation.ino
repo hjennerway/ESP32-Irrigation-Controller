@@ -57,7 +57,7 @@ extern "C" {
 // ---------- Hardware ----------
 static const char kFirmwareSignature[] __attribute__((used)) =
   "Original author: Beau Kaczmarek - https://github.com/numerik11/ESP32-Irrigation-Controller";
-static const char kFirmwareVersion[] = "3.2.6";
+static const char kFirmwareVersion[] = "3.3.6";
 static const char kFirmwareBuildDate[] = __DATE__ " " __TIME__;
 static const char kUpdateReportUrl[] =
   "https://irrigation-update-counter.beaukacz86.workers.dev/v1/report";
@@ -69,8 +69,9 @@ static bool updateReportPending = false;
 static uint32_t updateReportNextAttemptMs = 0;
 static const uint8_t MAX_ZONES = 16;
 #if defined(CONFIG_IDF_TARGET_ESP32)
-static const int I2C_SDA_DEFAULT = 21;
-static const int I2C_SCL_DEFAULT = 22;
+// KC868-A6 onboard input and relay expanders share this bus.
+static const int I2C_SDA_DEFAULT = 4;
+static const int I2C_SCL_DEFAULT = 15;
 #else
 static const int I2C_SDA_DEFAULT = 8;
 static const int I2C_SCL_DEFAULT = 9;
@@ -130,6 +131,14 @@ static int16_t tftPanelHeight = TFT_H_DEFAULT;
 static uint8_t tftRotation = 0; // ST7789 rotation: 0..3
 
 Adafruit_ST7789 tft = Adafruit_ST7789(&SPI, -1, -1, -1);
+
+// Reassert panel registers before a full-screen repaint. Electrical noise from
+// the flyback can change them while the ESP32's cached rotation stays intact.
+static inline void tftRefreshAndFillScreen(uint16_t color) {
+  tft.invertDisplay(true);
+  tft.setRotation(tftRotation);
+  tft.fillScreen(color);
+}
 
 // ---------- OLED ----------
 #define SCREEN_ADDRESS 0x3C
@@ -263,7 +272,11 @@ const uint8_t ALL_P = 6;
 const uint8_t PCH[ALL_P] = { P0, P1, P2, P3, P4, P5 };
 uint8_t mainsChannel = P4; // reserved for mains relay
 uint8_t tankChannel  = P5; // reserved for tank relay
+#if defined(SIX_ZONE_CARRIER)
+uint8_t zonesCount   = 6;  // six direct GPIO solenoid channels
+#else
 uint8_t zonesCount   = 4;  // 1..MAX_ZONES
+#endif
 
 // GPIO fallback (configurable polarity)
 bool useGpioFallback = false;
@@ -273,7 +286,11 @@ bool zoneGpioActiveLow[MAX_ZONES] = {false};
 bool mainsGpioActiveLow = false;
 bool tankGpioActiveLow  = false;
 bool tankEnabled     = true;
+#if defined(SIX_ZONE_CARRIER)
+int powerSupplyPin = 10;          // 3.3 V logic pump-enable output on carrier J5
+#else
 int powerSupplyPin = -1;          // optional switched supply enable output (-1 = disabled)
+#endif
 bool powerSupplyActiveLow = false;
 
 #if defined(CONFIG_IDF_TARGET_ESP32)
@@ -289,9 +306,15 @@ int zonePins[MAX_ZONES] = {
   15, 16, 17, 18, 6, 7,
   10, 11, -1, -1, -1, -1, -1, -1, -1, -1
 };
+#if defined(SIX_ZONE_CARRIER)
+int mainsPin = -1;               // no source relays on the six-zone carrier
+int tankPin  = -1;
+int tankLevelPin = 4;            // carrier J4, ADC1 input
+#else
 int mainsPin = 39;
 int tankPin  = 40;
-int tankLevelPin = 19; // ADC input (ESP32-S3: GPIO1..20 are ADC)
+int tankLevelPin = 19;           // ADC input (ESP32-S3: GPIO1..20 are ADC)
+#endif
 #endif
 
 #ifndef STATUS_LED_PIN
@@ -306,7 +329,11 @@ static const bool STATUS_LED_IS_ACTIVE_LOW = (STATUS_LED_ACTIVE_LOW != 0);
 // Physical rain sensor
 bool rainSensorEnabled = false;
 bool rainSensorInvert  = false;
+#if defined(SIX_ZONE_CARRIER)
+int  rainSensorPin     = 5;      // carrier J3, dry contact to GND
+#else
 int  rainSensorPin     = 16;
+#endif
 
 // Physical manual control buttons (disabled by default)
 int manualSelectPin = -1;   // cycles the target zone (INPUT_PULLUP, -1 = disabled)
@@ -394,6 +421,8 @@ uint32_t rainCooldownUntilEpoch = 0;     // when > now => block starts
 int      rainCooldownMin = 60;           // minutes to wait after rain clears
 int      rainThreshold24h_mm = 5;        // forecast/actual 24h total triggers delay
 bool     smartWateringEnabled = false;   // adjust scheduled/manual runtimes from temp/rain
+bool     smartRunTime2TempEnabled = false;
+float    smartRunTime2AboveTempC = 30.0f;
 float    smartCoolTempC = 18.0f;
 int      smartCoolAdjustPct = -20;
 float    smartHotTempC = 28.0f;
@@ -416,7 +445,9 @@ int      smartZoneHotPct[MAX_ZONES] = {0};
 int      smartZoneVeryHotPct[MAX_ZONES] = {0};
 bool     moistureProbeEnabled = false;
 bool     moistureUseMeteo = false;
-int      meteoMoisturePct = -1;
+int      meteoMoisturePct = -1; // Open-Meteo water volume percentage
+static const int METEO_DRY_VOLUME_PCT = 1;
+static const int METEO_WET_VOLUME_PCT = 36;
 unsigned long meteoMoistureFetchedMs = 0;
 unsigned long meteoMoistureAttemptMs = 0;
 bool     meteoMoistureAttempted = false;
@@ -424,6 +455,7 @@ int      moisturePin = -1;
 int      moistureDryRaw = 3000;
 int      moistureWetRaw = 1200;
 int      moistureSkipThresholdPct = 70;
+int      smartDryMoistureBonusPct = 30;
 
 // NEW Run mode: sequential (false) or concurrent (true)
 bool runZonesConcurrent = false;
@@ -664,6 +696,7 @@ int    tankPercent();
 bool   isTankLow();
 int    moistureRaw();
 int    moisturePercent();
+int    meteoMoistureVolumePercent();
 bool   isSoilWetForSmartSkip();
 String sourceModeText();
 bool refreshCurrentWeatherSnapshotFromCache();
@@ -1117,6 +1150,7 @@ void mqttPublishStatus(){
   d["moistureEnabled"] = moistureProbeEnabled;
   d["moistureSource"] = moistureUseMeteo ? "meteo" : "probe";
   d["moisturePct"] = moisturePercent();
+  d["moistureVolumePct"] = meteoMoistureVolumePercent();
   d["moistureRaw"] = moistureRaw();
   d["moistureSkip"] = isSoilWetForSmartSkip();
   JsonArray arr = d["zones"].to<JsonArray>();
@@ -1755,11 +1789,23 @@ int moistureRaw() {
   return (int)(acc / N);
 }
 
+int meteoMoistureVolumePercent() {
+  if (!moistureProbeEnabled || !moistureUseMeteo || meteoMoisturePct < 0) return -1;
+  if (millis() - meteoMoistureFetchedMs >= 2UL * 60UL * 60UL * 1000UL) return -1;
+  return meteoMoisturePct;
+}
+
 int moisturePercent() {
   if (!moistureProbeEnabled) return -1;
   if (moistureUseMeteo) {
-    if (millis() - meteoMoistureFetchedMs >= 2UL * 60UL * 60UL * 1000UL) return -1;
-    return meteoMoisturePct;
+    const int volumePct = meteoMoistureVolumePercent();
+    if (volumePct < 0) return -1;
+    if (volumePct <= METEO_DRY_VOLUME_PCT) return 0;
+    if (volumePct <= 8) return map(volumePct, METEO_DRY_VOLUME_PCT, 8, 0, 5);
+    if (volumePct <= 18) return map(volumePct, 8, 18, 5, 25);
+    if (volumePct <= 23) return map(volumePct, 18, 23, 25, 50);
+    if (volumePct <= METEO_WET_VOLUME_PCT) return map(volumePct, 23, METEO_WET_VOLUME_PCT, 50, 100);
+    return 100;
   }
   const int raw = moistureRaw();
   if (raw < 0) return -1;
@@ -1912,10 +1958,17 @@ inline void gpioPowerSupplyWrite(bool on) {
 }
 
 inline void setWaterSourceRelays(bool mainsOn, bool tankOn) {
+  // -1 disables the source output on both GPIO and onboard PCF relays.
+  mainsOn = mainsOn && mainsPin != -1;
+  tankOn = tankOn && tankPin != -1;
   if (mainsOn || tankOn) gpioPowerSupplyWrite(true);
 
   // Prefer PCF outputs for the classic wiring; otherwise drive the configured GPIO pins.
   if (!useGpioFallback) {
+    // Disabled source outputs are available to zones 5 and 6.
+    // Preserve those zone states when another zone changes the water source.
+    if (mainsPin == -1) mainsOn = zonesCount > 4 && zoneActive[4];
+    if (tankPin == -1) tankOn = zonesCount > 5 && zoneActive[5];
     // PCF8574: active-LOW
     pcfOut.digitalWrite(mainsChannel, mainsOn ? LOW : HIGH);
     pcfOut.digitalWrite(tankChannel,  tankOn  ? LOW : HIGH);
@@ -1928,8 +1981,11 @@ inline void setWaterSourceRelays(bool mainsOn, bool tankOn) {
 
 inline bool useExpanderForZone(int z) {
   if (useGpioFallback) return false;
-  // Reserve PCF channels P4/P5 for mains/tank; only zones 0-3 use the expander
-  return (z >= 0 && z < 4);
+  // P4/P5 become zone outputs independently when their source relay is disabled.
+  if (z < 0 || z >= ALL_P) return false;
+  if (z == 4) return mainsPin == -1;
+  if (z == 5) return tankPin == -1;
+  return true;
 }
 
 // Duration helper: slot=1 (primary) or 2 (secondary) with fallback to primary
@@ -1954,6 +2010,12 @@ static float smartWateringReferenceTempC() {
   if (isfinite(curTempC)) return curTempC;
   if (isfinite(todayMax_C)) return todayMax_C;
   return NAN;
+}
+
+static bool smartRunTime2Allowed(int slot) {
+  if (slot != 2 || !smartWateringEnabled || !smartRunTime2TempEnabled) return true;
+  const float tempC = smartWateringReferenceTempC();
+  return isfinite(tempC) && tempC > smartRunTime2AboveTempC;
 }
 
 static float temperatureForDisplay(float tempC) {
@@ -1990,15 +2052,29 @@ static int smartRuleAdjustment(int rule, int cool, int hot, int veryHot) {
   return 0;
 }
 
+static float smartMoistureRuntimeFactor(int wetPct, int skipPct, int dryBonusPct) {
+  if (wetPct < 0) return 1.0f;
+  if (skipPct <= 0) return 0.0f;
+  if (wetPct >= skipPct) return 0.0f;
+  const int dryCutoffPct = min(25, max(1, skipPct / 2));
+  if (wetPct < dryCutoffPct) {
+    const float dryShare = 1.0f - (float)wetPct / (float)dryCutoffPct;
+    return 1.0f + (float)dryBonusPct / 100.0f * dryShare;
+  }
+  const float wetShare = (float)(wetPct - dryCutoffPct) / (float)(skipPct - dryCutoffPct);
+  return 1.0f - wetShare * wetShare;
+}
+
 static float smartFactorForZone(int z) {
   if (!smartWateringEnabled) return 1.0f;
 
   const float actualRain24h = last24hActualRain();
   const float forecastRain24h = isfinite(rainNext24h_mm) ? rainNext24h_mm : 0.0f;
+  const int wetPct = moisturePercent();
 
   if (actualRain24h > smartActualRainSkipMm ||
       forecastRain24h > smartForecastRainSkipMm) return 0.0f;
-  if (isSoilWetForSmartSkip()) return 0.0f;
+  if (wetPct >= 0 && wetPct >= moistureSkipThresholdPct) return 0.0f;
 
   // Opt-out bypasses runtime adjustments, but keeps rain and wet-soil skip protection.
   if (z >= 0 && z < MAX_ZONES && smartZoneMode[z] == 1) return 1.0f;
@@ -2012,7 +2088,8 @@ static float smartFactorForZone(int z) {
   if (actualRain24h > 0.0f && actualRain24h <= smartActualRainSkipMm) {
     factor *= (100.0f + smartLightRainAdjustPct) / 100.0f;
   }
-  return constrain(factor, 0.0f, 1.0f + smartMaximumIncreasePct / 100.0f);
+  factor *= smartMoistureRuntimeFactor(wetPct, moistureSkipThresholdPct, smartDryMoistureBonusPct);
+  return constrain(factor, 0.0f, 1.0f + min(smartMaximumIncreasePct, 100) / 100.0f);
 }
 
 static float smartWateringFactor() {
@@ -2029,11 +2106,14 @@ static unsigned long smartLimitRuntime(unsigned long base, float factor, int min
 }
 
 static unsigned long smartWateringDurationForSlot(int z, int slot) {
+  if (!smartRunTime2Allowed(slot)) return 0;
   unsigned long base = durationForSlot(z, slot);
   if (!smartWateringEnabled || base == 0) return base;
 
   const float factor = smartFactorForZone(z);
-  return smartLimitRuntime(base, factor, smartMinimumMin, smartMaximumIncreasePct);
+  // The temperature-triggered second run uses its saved time. Smart skip rules still apply.
+  if (slot == 2 && smartRunTime2TempEnabled) return factor <= 0.0f ? 0 : base;
+  return smartLimitRuntime(base, factor, smartMinimumMin, min(smartMaximumIncreasePct, 100));
 }
 
 inline bool isValidAdcPin(int pin) {
@@ -2423,16 +2503,26 @@ static NextWaterInfo computeNextWatering();
 
 // ---------- I2C init ----------
 bool initExpanders() {
+  // Match the saved bus pins when the expander library calls begin().
+  pcfIn = PCF8574(&I2Cbus, 0x22, i2cSdaPin, i2cSclPin);
+  pcfOut = PCF8574(&I2Cbus, 0x24, i2cSdaPin, i2cSclPin);
   bool haveIn  = i2cPing(0x22);
   bool haveOut = i2cPing(0x24);
   Serial.printf("[I2C] ping 0x22=%d 0x24=%d\n", haveIn, haveOut);
   if (!haveOut) return false;
 
-  for (int i=0;i<3 && !pcfOut.begin();++i) delay(5);
-  for (int i=0;i<3 && !pcfIn.begin(); ++i) delay(5);
-
-  for (uint8_t ch=P0; ch<=P5; ch++) { pcfOut.pinMode(ch, OUTPUT); pcfOut.digitalWrite(ch, HIGH); }
-  for (uint8_t ch=P0; ch<=P5; ch++) { pcfIn.pinMode (ch, INPUT);  pcfIn.digitalWrite(ch, HIGH); }
+  // begin() writes the initial pin state; configure active-low relays OFF first.
+  for (uint8_t ch=P0; ch<=P5; ch++) pcfOut.pinMode(ch, OUTPUT, HIGH);
+  for (uint8_t ch=P0; ch<=P5; ch++) pcfIn.pinMode(ch, INPUT);
+  bool outputReady = false;
+  for (int i=0; i<3 && !outputReady; ++i) {
+    outputReady = pcfOut.begin();
+    if (!outputReady) delay(5);
+  }
+  if (!outputReady) return false;
+  if (haveIn) {
+    for (int i=0;i<3 && !pcfIn.begin(); ++i) delay(5);
+  }
   return true;
 }
 
@@ -2638,9 +2728,8 @@ static bool initTftDisplay() {
   SPI.begin(tftSclkPin, -1, tftMosiPin, tftCsPin);
   tftInitBacklightPwm();
   tft.init(tftPanelWidth, tftPanelHeight);
-  tft.setRotation(tftRotation);
   tft.setTextWrap(false);
-  tft.fillScreen(C_BG);
+  tftRefreshAndFillScreen(C_BG);
   tftBacklight(true);
   markTftScreensDirty();
   return true;
@@ -2650,7 +2739,7 @@ static void showTftBootSplash() {
   if (!displayEnabled || !displayUseTft) return;
   const int H = tft.height();
   const int titleSize = (tft.width() >= 300) ? 3 : 2;
-  tft.fillScreen(C_BG);
+  tftRefreshAndFillScreen(C_BG);
   tftPrintCentered("Irrigation", max(8, H / 8), titleSize, C_ACCENT);
   tftPrintCentered("AP: ESPIrrigationAP", max(44, H / 3), 1, C_TEXT);
   tftPrintCentered("http://192.168.4.1", max(62, H / 3 + 18), 1, C_MUTED);
@@ -2659,7 +2748,7 @@ static void showTftBootSplash() {
 static void showTftConnectedScreen() {
   if (!displayEnabled || !displayUseTft) return;
   const int H = tft.height();
-  tft.fillScreen(C_BG);
+  tftRefreshAndFillScreen(C_BG);
   tftPrintCentered("Connected", max(8, H / 10), (tft.width() >= 300) ? 3 : 2, C_ACCENT);
   tftPrintCentered("IP " + WiFi.localIP().toString(), max(42, H / 3), 1, C_TEXT);
   tftPrintCentered("espirrigation.local", max(60, H / 3 + 18), 1, C_MUTED);
@@ -2889,7 +2978,7 @@ void handleDiagnosticsJson() {
     z["enabled"] = i < (int)zonesCount;
     z["gpio"] = zonePins[i];
     z["activeLow"] = zoneGpioActiveLow[i];
-    if (i < ALL_P) z["pcfChannel"] = PCH[i];
+    if (useExpanderForZone(i)) z["pcfChannel"] = PCH[i];
     else z["pcfChannel"] = nullptr;
   }
   JsonObject sensorPins = pins["sensors"].to<JsonObject>();
@@ -2915,6 +3004,7 @@ void handleDiagnosticsJson() {
   water["moistureEnabled"] = moistureProbeEnabled;
   water["moistureSource"] = moistureUseMeteo ? "meteo" : "probe";
   water["moisturePct"] = moisturePercent();
+  water["moistureVolumePct"] = meteoMoistureVolumePercent();
   water["moistureRaw"] = moistureRaw();
   water["moistureSkip"] = isSoilWetForSmartSkip();
   water["masterOn"] = systemMasterEnabled;
@@ -3290,10 +3380,6 @@ void setup() {
   // Route larger heap allocations to PSRAM before long-lived page/cache buffers reserve.
   configurePsramForLargeBuffers();
 
-  // I2C bus
-  I2Cbus.begin(i2cSdaPin, i2cSclPin, 100000);
-  I2Cbus.setTimeOut(20);
-
   bootMillis = millis();
 
   // Pre-size hot Strings to reduce heap churn over long runtimes.
@@ -3322,6 +3408,11 @@ void setup() {
   loadRainHistoryState();
   sanitizePinConfig();
   validatePinMap();
+  // Start the bus only after loading the persisted pin configuration.
+  bool i2cStarted = I2Cbus.begin(i2cSdaPin, i2cSclPin, 100000);
+  I2Cbus.setTimeOut(20);
+  Serial.printf("[I2C] SDA=%d SCL=%d start=%s\n",
+                i2cSdaPin, i2cSclPin, i2cStarted ? "OK" : "FAILED");
   if (!LittleFS.exists("/schedule.txt")) saveSchedule();
   loadSchedule();
   initManualButtons();
@@ -3367,7 +3458,7 @@ void setup() {
       showTftBootSplash();
     }
   } else {
-    if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
+    if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS, true, false)) {
       Serial.println("SSD1306 init failed");
       while (true) delay(100);
     }
@@ -3584,6 +3675,7 @@ void setup() {
     doc["moistureEnabled"] = moistureProbeEnabled;
     doc["moistureSource"] = moistureUseMeteo ? "meteo" : "probe";
     doc["moisturePct"] = moisturePercent();
+    doc["moistureVolumePct"] = meteoMoistureVolumePercent();
     doc["moistureRaw"] = moistureRaw();
     doc["moistureSkip"] = isSoilWetForSmartSkip();
 
@@ -3797,10 +3889,10 @@ void setup() {
 
     tftInitBacklightPwm();
 
-    tft.fillScreen(ST77XX_RED);   delay(120);
-    tft.fillScreen(ST77XX_GREEN); delay(120);
-    tft.fillScreen(ST77XX_BLUE);  delay(120);
-    tft.fillScreen(ST77XX_BLACK);
+    tftRefreshAndFillScreen(ST77XX_RED);   delay(120);
+    tftRefreshAndFillScreen(ST77XX_GREEN); delay(120);
+    tftRefreshAndFillScreen(ST77XX_BLUE);  delay(120);
+    tftRefreshAndFillScreen(ST77XX_BLACK);
     tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
     tft.setTextSize(2);
     tft.setCursor(10, 10);
@@ -4080,7 +4172,7 @@ void loop() {
     if (!displayEnabled) {
       // No display to clear.
     } else if (displayUseTft) {
-      tft.fillScreen(C_BG);
+      tftRefreshAndFillScreen(C_BG);
     } else {
       display.clearDisplay();
       display.display();
@@ -4306,7 +4398,7 @@ void drawManualSelection() {
   }
 
   if (layoutChanged) {
-    tft.fillScreen(C_BG);
+    tftRefreshAndFillScreen(C_BG);
     drawTopBar("Manual", "BTN", C_ACCENT);
 
     int cardW = W - 24;
@@ -5341,7 +5433,7 @@ void updateLCDForZone(int zone) {
   int barH = 16;
 
   if (layoutChanged) {
-    tft.fillScreen(C_BG);
+    tftRefreshAndFillScreen(C_BG);
     lastRunRemBuf[0] = '\0';
     lastRunElapsedBuf[0] = '\0';
     lastRunTotalBuf[0] = '\0';
@@ -5534,7 +5626,7 @@ void RainScreen(){
 
   bool layoutChanged = (!init || lastW != W || lastH != H);
   if (layoutChanged) {
-    tft.fillScreen(C_BG);
+    tftRefreshAndFillScreen(C_BG);
     lastW = W;
     lastH = H;
     init = true;
@@ -5737,6 +5829,7 @@ void RainScreen(){
     lastRssi = rssi;
     lastMqtt = mqttOk;
   }
+
 }
 
 void HomeScreen() {
@@ -5904,7 +5997,7 @@ void HomeScreen() {
     int headerH = 24;
 
     if (fullRedraw) {
-      tft.fillScreen(C_BG);
+      tftRefreshAndFillScreen(C_BG);
       modernInit = true;
       lastW = W;
       lastH = H;
@@ -6279,7 +6372,7 @@ void HomeScreen() {
     const int envH = max(48, H - envY - 8);
 
     if (fullRedraw) {
-      tft.fillScreen(C_BG);
+      tftRefreshAndFillScreen(C_BG);
       portraitInit = true;
       lastW = W;
       lastH = H;
@@ -6562,13 +6655,17 @@ bool shouldStartZone(int zone) {
 
   if (match1 || match2) {
     lastCheckedMinute[zone] = mn;
-    lastStartSlot[zone] = match2 ? 2 : 1;
+    lastStartSlot[zone] = match1 ? 1 : 2;
     if (noWaterPeriodActiveNow()) {
       cancelStart(zone, "NO WATERING", false);
       return false;
     }
     unsigned long base = durationForSlot(zone, lastStartSlot[zone]);
     if (base == 0) return false;
+    if (!smartRunTime2Allowed(lastStartSlot[zone])) {
+      logEvent(zone, "CANCELLED", "TEMP", true);
+      return false;
+    }
     unsigned long adjusted = smartWateringDurationForSlot(zone, lastStartSlot[zone]);
     if (adjusted == 0) {
       logEvent(zone, "CANCELLED", "SMART", true);
@@ -6596,6 +6693,7 @@ void turnOnZone(int z) {
   if (noWaterPeriodActiveNow()) { cancelStart(z, "NO WATERING", false); return; }
   if (isBlockedNow())  { cancelStart(z, "BLOCKED", false); return; }
   if (rainActive)      { cancelStart(z, "RAIN",    true ); return; }
+  if (!smartRunTime2Allowed(lastStartSlot[z])) { cancelStart(z, "TEMP", true); return; }
   if (windBlocksZone(z)) { pendingStart[z] = true; logEvent(z, "QUEUED", "WIND", false); return; }
 
   const bool usePcf = useExpanderForZone(z);
@@ -6619,7 +6717,7 @@ void turnOnZone(int z) {
   }
 
   unsigned long total = smartWateringDurationForSlot(z, lastStartSlot[z]);
-  if (total == 0) total = smartWateringDurationForSlot(z, 1);
+  if (total == 0 && lastStartSlot[z] != 2) total = smartWateringDurationForSlot(z, 1);
   if (total == 0) { cancelStart(z, "SMART", true); return; }
   zoneStartMs[z] = millis();
   zoneActive[z] = true;
@@ -6760,7 +6858,7 @@ bool turnOnValveManual(int z, String* error) {
   g_forceRunReset = true;
   lastScreenRefresh = 0;
   if (displayEnabled && displayUseTft) {
-    tft.fillScreen(C_BG);
+    tftRefreshAndFillScreen(C_BG);
     updateLCDForZone(z);
   } else {
     HomeScreen();
@@ -6811,7 +6909,7 @@ void turnOffValveManual(int z) {
     (manualScreenUntilMs != 0 && (int32_t)(manualScreenUntilMs - millis()) > 0);
 
   if (displayEnabled && displayUseTft) {
-    tft.fillScreen(C_BG);
+    tftRefreshAndFillScreen(C_BG);
     g_forceRunReset = true;
     if (!manualOverlayActive) g_forceHomeReset = true;
   } else if (displayEnabled) {
@@ -6911,6 +7009,8 @@ void handleRoot() {
   if (cityName == "") cityName = "-";
 
   const int    tankPct   = tankPercent();
+  const float  globalSmartFactor = smartWateringFactor();
+  const int    globalRuntimePct = smartWateringEnabled ? (int)lroundf(globalSmartFactor * 100.0f) : 100;
   const int    rssi      = WiFi.RSSI();
   const String rssiLabel = wifiSignalQuality(rssi);
   const String causeText = rainDelayCauseText();
@@ -7291,7 +7391,7 @@ void handleRoot() {
   html += F("@media(max-width:720px){.wrap{padding:0 10px;margin:10px auto}.nav .meta{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.pill,#themeBtn{width:100%;min-width:0}.hero-shell{padding:13px}.hero-mini-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dash-nav{top:8px;overflow:auto;flex-wrap:nowrap}.summary-card{grid-column:span 12}.weather-card .summary-metric-grid,.next-card .summary-metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.card{padding:13px}}");
   html += F("@media(max-width:440px){.nav .meta{grid-template-columns:1fr}.hero-actions{grid-template-columns:1fr}.hero-mini-grid{grid-template-columns:1fr}.weather-card .summary-metric-grid,.next-card .summary-metric-grid{grid-template-columns:1fr}.next-card .metric-wide{grid-column:auto}.condition-wrap,.wind-compass-wrap{align-items:flex-start}.days-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}");
   flush();
-  html += F(".dash-head{margin:12px 0;padding:14px;border-top:3px solid var(--primary);box-shadow:var(--shadow)}.dash-head-top{display:flex;align-items:center;justify-content:space-between;gap:14px}.dash-head-copy{min-width:0}.dash-head-title{margin:2px 0 5px;font-size:1.35rem;line-height:1.15;letter-spacing:0}.dash-head-context{display:flex;align-items:center;gap:7px;flex-wrap:wrap;color:var(--muted);font-size:.82rem;font-weight:700}.dash-head-context a{color:var(--ink)}.dash-head-actions{display:flex;gap:7px;flex:0 0 auto}.dash-head-actions .btn{padding:8px 11px;min-width:0}.dash-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:12px;border:1px solid var(--line);border-radius:7px;overflow:hidden}.dash-metric{min-width:0;padding:9px 11px;background:var(--panel);border-left:1px solid var(--line)}.dash-metric:first-child{border-left:0}.dash-metric-k{display:block;color:var(--muted);font-size:.65rem;font-weight:800;letter-spacing:.08em;text-transform:uppercase}.dash-metric-v{display:block;margin-top:3px;font-size:1.03rem;font-weight:800;line-height:1.12;overflow-wrap:anywhere}.dash-metric-sub{display:block;margin-top:3px;color:var(--muted);font-size:.74rem;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.dash-metric-weather{display:flex;align-items:center;gap:6px}.dash-head+.dash-nav{margin-top:0}@media(max-width:760px){.dash-head-top{align-items:flex-start;flex-direction:column}.dash-head-actions{width:100%}.dash-head-actions .btn{flex:1;text-align:center}.dash-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.dash-metric:nth-child(3){border-left:0;border-top:1px solid var(--line)}.dash-metric:nth-child(4){border-top:1px solid var(--line)}}@media(max-width:440px){.dash-head-title{font-size:1.2rem}.dash-head-context{align-items:flex-start;flex-direction:column;gap:3px}.dash-head-actions .btn{padding:8px 6px;font-size:.82rem}.dash-metric{padding:8px}.dash-metric-v{font-size:.94rem}}");
+  html += F(".dash-head{margin:12px 0;padding:14px;border-top:3px solid var(--primary);box-shadow:var(--shadow)}.dash-head-top{display:flex;align-items:center;justify-content:space-between;gap:14px}.dash-head-copy{min-width:0}.dash-head-title{margin:2px 0 5px;font-size:1.35rem;line-height:1.15;letter-spacing:0}.dash-head-context{display:flex;align-items:center;gap:7px;flex-wrap:wrap;color:var(--muted);font-size:.82rem;font-weight:700}.dash-head-context a{color:var(--ink)}.dash-head-actions{display:flex;gap:7px;flex:0 0 auto}.dash-head-actions .btn{padding:8px 11px;min-width:0}.dash-metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));margin-top:12px;border:1px solid var(--line);border-radius:7px;overflow:hidden}.dash-metric{min-width:0;padding:9px 11px;background:var(--panel);border-left:1px solid var(--line)}.dash-metric:first-child{border-left:0}.dash-metric-k{display:block;color:var(--muted);font-size:.65rem;font-weight:800;letter-spacing:.08em;text-transform:uppercase}.dash-metric-v{display:block;margin-top:3px;font-size:1.03rem;font-weight:800;line-height:1.12;overflow-wrap:anywhere}.dash-metric-sub{display:block;margin-top:3px;color:var(--muted);font-size:.74rem;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.dash-metric-weather{display:flex;align-items:center;gap:6px}.dash-head+.dash-nav{margin-top:0}@media(max-width:760px){.dash-head-top{align-items:flex-start;flex-direction:column}.dash-head-actions{width:100%}.dash-head-actions .btn{flex:1;text-align:center}.dash-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.dash-metric:nth-child(3){border-left:0}.dash-metric:nth-child(n+3){border-top:1px solid var(--line)}.dash-metric:nth-child(5){grid-column:1/-1;border-left:0}}@media(max-width:440px){.dash-head-title{font-size:1.2rem}.dash-head-context{align-items:flex-start;flex-direction:column;gap:3px}.dash-head-actions .btn{padding:8px 6px;font-size:.82rem}.dash-metric{padding:8px}.dash-metric-v{font-size:.94rem}}");
   // Controller summary visual hierarchy
   html += F(".summary-shell{position:relative;padding:10px;overflow:hidden;background:linear-gradient(135deg,rgba(37,99,235,.055),rgba(8,145,178,.025) 46%,rgba(96,165,250,.045));border-color:var(--line)}");
   html += F(".summary-shell::before{content:'';position:absolute;inset:0 0 auto;height:3px;background:linear-gradient(90deg,#1e40af,#2563eb 48%,#60a5fa)}");
@@ -7307,6 +7407,7 @@ void handleRoot() {
   flush();
   html += F(".summary-subhead{display:flex;align-items:center;gap:9px;margin-top:2px;color:var(--summary-accent)}.summary-subhead::after{content:'';height:1px;flex:1;background:var(--line)}");
   html += F(".status-pills .badge{position:relative;border-radius:8px;background:var(--panel);font-weight:650}.status-pills .badge::before{content:'';width:8px;height:8px;border-radius:50%;background:currentColor;box-shadow:0 0 0 3px color-mix(in srgb,currentColor 13%,transparent)}.status-pills .b-ok{color:#2563eb}.status-pills .b-warn{color:#b45309}.status-pills .b-bad{color:#b91c1c}.status-pills .badge b{color:var(--ink)}");
+  html += F("html[data-theme='light'] .zone-row.is-active{box-shadow:inset 3px 0 #15803d,0 6px 16px rgba(21,128,61,.1)}html[data-theme='dark'] .zone-row.is-active{box-shadow:inset 3px 0 #4ade80,0 6px 16px rgba(74,222,128,.12)}.zone-dot.on{background:#16a34a;box-shadow:0 0 0 3px rgba(22,163,74,.14)}html[data-theme='dark'] .zone-dot.on{background:#4ade80;box-shadow:0 0 0 3px rgba(74,222,128,.16)}");
   html += F(".next-card .summary-note{margin-top:auto;border-left:3px solid var(--summary-accent);background:color-mix(in srgb,var(--summary-accent) 6%,var(--panel));line-height:1.55}.next-card .summary-note strong{color:var(--ink)}");
   html += F("html[data-theme='dark'] .summary-shell{background:linear-gradient(135deg,rgba(37,99,235,.09),rgba(8,145,178,.035) 46%,rgba(96,165,250,.06))}html[data-theme='dark'] .summary-card{background:var(--card)}");
   html += F("@media(max-width:720px){.summary-shell{padding:8px}.summary-card{border-left-width:3px}.summary-card h3{min-height:38px}.summary-heading-icon{width:31px;height:31px;flex-basis:31px}.summary-card .metric-tile:hover{border-color:var(--line)}}@media(max-width:440px){.summary-shell{padding:6px}.summary-card{padding:12px}.summary-card::after{display:none}.summary-meta.status-pills{grid-template-columns:repeat(2,minmax(0,1fr))}.status-pills .badge{padding:7px 6px;font-size:.76rem}}");
@@ -7379,6 +7480,11 @@ void handleRoot() {
   html += F("%</span><span class='dash-metric-sub' id='heroTankSub'>");
   html += sourceModeText();
   html += F("</span></div>");
+  html += F("<div class='dash-metric'><span class='dash-metric-k'>Global Runtime Factor</span><span class='dash-metric-v' id='heroSmartFactorValue'>");
+  html += String(globalRuntimePct);
+  html += F("%</span><span class='dash-metric-sub' id='heroSmartFactorSub'>Smart Watering ");
+  html += smartWateringEnabled ? F("on") : F("off");
+  html += F("</span></div>");
   html += F("<div class='dash-metric'><span class='dash-metric-k'>Next Start</span><span class='dash-metric-v' id='heroNextValue'>");
   html += nextWaterLabel;
   html += F("</span><span class='dash-metric-sub' id='heroNextSub'>");
@@ -7393,7 +7499,7 @@ void handleRoot() {
   html += F("<div class='wrap'><div class='dash-nav glass'><a href='#summary-section'>Summary</a><a href='#schedules-section'>Schedules</a><a href='#zones-section'>Zones</a><a href='#controls-section'>Controls</a></div></div>");
 
   // --- Summary cards ---
-  html += F("<div class='wrap section-block' id='summary-section'><div class='section-head collapsible-section-head'><div class='section-head-copy'><div class='section-kicker'>Overview</div><h2>Controller summary</h2><p class='section-summary'>Live weather, delays and the next scheduled watering.</p></div>");
+  html += F("<div class='wrap section-block' id='summary-section'><div class='section-head collapsible-section-head'><div class='section-head-copy'><div class='section-kicker'>Overview</div><p class='section-summary'>Live weather, delays and the next scheduled watering.</p></div>");
   html += F("<button class='btn btn-secondary collapse-toggle' type='button' id='summaryToggle' aria-controls='summaryBody' aria-expanded='false'>Show Summary</button></div>");
   html += F("<div id='summaryBody' class='glass section summary-shell' style='display:none'><div class='grid summary-grid'>");
 
@@ -7469,9 +7575,13 @@ void handleRoot() {
       html += F("No valid reading");
     } else {
       html += String(moisturePctNow);
-      html += moistureUseMeteo ? F("% water volume (Open-Meteo 0-1 cm), skip at ") : F("% wet, skip at ");
-      html += String(moistureSkipThresholdPct);
-      html += F("%");
+      if (moistureUseMeteo) {
+        html += F("% (Moisture from last rain)");
+      } else {
+        html += F("% wet, skip at ");
+        html += String(moistureSkipThresholdPct);
+        html += F("%");
+      }
     }
     html += F("</span><span class='smart-extra'><br><strong>Applies To:</strong> Scheduled and manual runs.</span></div></div>");
   }
@@ -7489,9 +7599,9 @@ void handleRoot() {
     }
     return String(v);
   };
-  html += F("<div class='wrap section-block' id='schedules-section'><div class='section-head'><div><div class='section-kicker'>Scheduling</div><h2>Zone schedules</h2></div>");
+  html += F("<div class='wrap section-block' id='schedules-section'><div class='section-head'><div><div class='section-kicker'>Scheduling</div></div>");
   html += F("<p class='section-note'></p></div>");
-  html += F("<div class='card sched sched-shell'><div class='sched-top'><div class='sched-top-copy'><div class='section-kicker'>Planner</div><h3>Weekly schedule editor</h3><p>Set watering days, start times and run duration for each zone.</p></div>");
+  html += F("<div class='card sched sched-shell'><div class='sched-top'><div class='sched-top-copy'><div class='section-kicker'>Planner</div><h3>Program Watering Times</h3><p>Set watering days, start times and run duration for each zone.</p></div>");
   html += F("<div class='sched-tools'><button class='btn btn-secondary collapse-toggle' type='button' id='schedToggle' aria-controls='schedBody' aria-expanded='false'>Show Schedules</button><button class='btn' id='btn-save-all' title='Save all zone schedules'>Save All</button></div></div>");
   html += F("<div id='schedBody' class='sched-ctr sched-body' style='display:none'>");
   html += F("<div class='sched-grid'>");
@@ -7588,7 +7698,7 @@ void handleRoot() {
   flush();
 
   // --- Live Zones ---
-  html += F("<div class='wrap section-block' id='zones-section'><div class='section-head'><div><div class='section-kicker'>Live Control</div><h2>Zone overview</h2></div>");
+  html += F("<div class='wrap section-block' id='zones-section'><div class='section-head'><div><div class='section-kicker'>Live Control</div></div>");
   html += F("<p class='section-note'></p></div>");
   html += F("<div class='card zones-shell'>");
 
@@ -7664,7 +7774,7 @@ void handleRoot() {
   flush();
 
   // --- System Controls ---
-  html += F("<div class='wrap section-block controls-shell' id='controls-section'><div class='section-head'><div><div class='section-kicker'>Actions</div><h2>Controller controls</h2></div>");
+  html += F("<div class='wrap section-block controls-shell' id='controls-section'><div class='section-head'><div><div class='section-kicker'>Actions</div></div>");
   html += F("<p class='section-note'></p></div>");
   html += F("<div class='action-grid'>");
   html += F("<div class='card action-card'><div class='action-copy'><h3>Quick Actions</h3><p>Clear active delays, resume automation, or restart the controller.</p></div><div class='toolbar'><button class='btn btn-secondary' id='btn-clear-delays'>Clear Delays</button><button class='btn btn-secondary' id='btn-resume'>Resume</button><button class='btn btn-danger' id='rebootBtn'>Reboot</button></div></div>");
@@ -7755,8 +7865,8 @@ function updateDaylightCards(st){
   if(hint)hint.textContent=known?(seconds===0?'Same as yesterday':(delta>0?'Longer':'Shorter')+' than yesterday'):'Compared with yesterday';
 }
 )DAYLIGHTJS");
-  html += F("let homeStatusBusy=false,homeStatusTimer=null,homeStatusController=null,homeStatusPaused=false;");
-  html += F("async function refreshStatus(){if(homeStatusPaused||homeStatusBusy)return;clearTimeout(homeStatusTimer);if(document.hidden){homeStatusTimer=setTimeout(refreshStatus,2000);return;}homeStatusBusy=true;homeStatusController=new AbortController();const timeout=setTimeout(()=>homeStatusController?.abort(),8000);try{const r=await fetch('/status',{cache:'no-store',signal:homeStatusController.signal});if(!r.ok)throw Error('Status unavailable');const st=await r.json();");
+  html += F("const HOME_STATUS_REFRESH_MS=5000,HOME_STATUS_ACTIVE_REFRESH_MS=1000;function homeStatusRefreshInterval(st){return Array.isArray(st.zones)&&st.zones.some(z=>z&&z.active)?HOME_STATUS_ACTIVE_REFRESH_MS:HOME_STATUS_REFRESH_MS;}let homeStatusRefreshMs=HOME_STATUS_REFRESH_MS,homeStatusBusy=false,homeStatusTimer=null,homeStatusController=null,homeStatusPaused=false;");
+  html += F("async function refreshStatus(){if(homeStatusPaused||homeStatusBusy)return;clearTimeout(homeStatusTimer);if(document.hidden)return;homeStatusBusy=true;homeStatusController=new AbortController();const timeout=setTimeout(()=>homeStatusController?.abort(),8000);try{const r=await fetch('/status',{cache:'no-store',signal:homeStatusController.signal});if(!r.ok)throw Error('Status unavailable');const st=await r.json();homeStatusRefreshMs=homeStatusRefreshInterval(st);");
   html += F("updateWifiSummary(st);");
   html += F("if(typeof st.deviceEpoch==='number' && st.deviceEpoch>0 && _devEpoch===null){ startDeviceClock(st.deviceEpoch); }");
   html += F("const rb=document.getElementById('rainBadge');const wb=document.getElementById('windBadge');");
@@ -7845,8 +7955,9 @@ function updateDaylightCards(st){
   html += F("(function(){ const note=document.getElementById('smartNote'); const status=document.getElementById('smartStatusText'); const factor=document.getElementById('smartFactorText'); const skip=document.getElementById('smartSkipText'); const moisture=document.getElementById('smartMoistureText');");
   html += F("const enabled=!!st.smartWatering; const pct=(typeof st.smartFactor==='number')?Math.round(st.smartFactor*100):100;");
   html += F("if(note) note.classList.toggle('is-disabled',!enabled); if(status) status.textContent=enabled?'Enabled':'Disabled'; if(factor) factor.textContent=(enabled?pct:100)+'%';");
+  html += F("const heroFactor=document.getElementById('heroSmartFactorValue'); const heroFactorSub=document.getElementById('heroSmartFactorSub'); if(heroFactor) heroFactor.textContent=(enabled?pct:100)+'%'; if(heroFactorSub) heroFactorSub.textContent=enabled?'Smart Watering on':'Smart Watering off';");
   html += F("if(skip) skip.textContent=(enabled&&pct<=0)?' - global rules skip starts; zone overrides may differ':'';");
-  html += F("if(moisture){ if(!st.moistureEnabled) moisture.textContent='Disabled'; else if(typeof st.moisturePct!=='number'||st.moisturePct<0) moisture.textContent='No valid reading'; else moisture.textContent=Math.round(st.moisturePct)+(st.moistureSource==='meteo'?'% water volume (Open-Meteo 0-1 cm)':'% wet')+(st.moistureSkip?' - skip active':''); }");
+  html += F("if(moisture){ if(!st.moistureEnabled) moisture.textContent='Disabled'; else if(typeof st.moisturePct!=='number'||st.moisturePct<0) moisture.textContent='No valid reading'; else moisture.textContent=Math.round(st.moisturePct)+(st.moistureSource==='meteo'?'% (Moisture from last rain)':'% wet')+(st.moistureSkip?' - skip active':''); }");
   html += F("})();");
 
   // Next Water
@@ -7863,7 +7974,7 @@ function updateDaylightCards(st){
   html += F("if(hs) hs.textContent=masterOff?'Automation blocked':(epoch?(name+(dur>0?(' - '+fmtDur(dur)):'')):(st.rainDelayActive?'Waiting for rain delay to clear':'No queued run'));");
   html += F("})();");
 
-  html += F("}catch(e){}finally{clearTimeout(timeout);homeStatusBusy=false;homeStatusController=null;if(!homeStatusPaused)homeStatusTimer=setTimeout(refreshStatus,2000);} } window.addEventListener('pagehide',()=>{homeStatusPaused=true;clearTimeout(homeStatusTimer);homeStatusController?.abort();});window.addEventListener('pageshow',e=>{if(e.persisted){homeStatusPaused=false;refreshStatus();}});refreshStatus();");
+  html += F("}catch(e){}finally{clearTimeout(timeout);homeStatusBusy=false;homeStatusController=null;if(!homeStatusPaused&&!document.hidden)homeStatusTimer=setTimeout(refreshStatus,homeStatusRefreshMs);} } document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(homeStatusTimer);}else if(!homeStatusPaused){refreshStatus();}});window.addEventListener('pagehide',()=>{homeStatusPaused=true;clearTimeout(homeStatusTimer);homeStatusController?.abort();});window.addEventListener('pageshow',e=>{if(e.persisted){homeStatusPaused=false;refreshStatus();}});refreshStatus();");
 
   // expose zonesCount & Save All
   html += F("const ZC="); html += String(zonesCount); html += F(";");
@@ -7964,6 +8075,7 @@ void handleSetupPage() {
   else setupModelLabel.replace("_", " ");
   int setupMoistureRaw = moistureRaw();
   int setupMoisturePct = moisturePercent();
+  int setupMeteoVolumePct = meteoMoistureVolumePercent();
   if (setupMoistureRaw >= 0 && moistureDryRaw != moistureWetRaw) {
     setupMoisturePct = constrain(map(setupMoistureRaw, moistureDryRaw, moistureWetRaw, 0, 100), 0, 100);
   }
@@ -8194,14 +8306,14 @@ void handleSetupPage() {
   html += F("<div class='setup-badge'><div class='setup-badge-k'>Zone Count</div><div class='setup-badge-v'>"); html += String(zonesCount); html += F(" configured</div></div>");
   html += F("<div class='setup-badge'><div class='setup-badge-k'>Display</div><div class='setup-badge-v'>"); html += setupDisplayLabel; html += F("</div></div>");
   html += F("<div class='setup-badge'><div class='setup-badge-k'>Water Source</div><div class='setup-badge-v'>"); html += setupTankLabel; html += F("</div></div>");
-  html += F("<div class='setup-badge'><div class='setup-badge-k'>Time Mode</div><div class='setup-badge-v'>"); html += setupTzLabel; html += F("</div></div>");
+  html += F("<div class='setup-badge'><div class='setup-badge-k'>Timezone Mode</div><div class='setup-badge-v'>"); html += setupTzLabel; html += F("</div></div>");
   html += F("<div class='setup-badge'><div class='setup-badge-k'>Forecast Site</div><div class='setup-badge-v'>"); html += setupWeatherLabel; html += F("</div></div>");
   html += F("<div class='setup-badge'><div class='setup-badge-k'>Forecast Model</div><div class='setup-badge-v'>"); html += setupModelLabel; html += F("</div></div>");
   html += F("</div></div>");
-  html += F("<style>#setupForm{display:flex;flex-direction:column}.card.narrow{width:300mm;max-width:100%;align-self:center}#setupForm>.setup-nav{order:0}#setupForm>.setup-actions-top{order:1}#smart-card{order:10}#delays-card{order:20}#no-water-card{order:25}#weather-card{order:30}#tank-card{order:40}#rain-card{order:50}#timezone-card{order:60}#pins-card{order:70}#i2c-card{order:80}#buttons-card{order:90}#display-card{order:100}#advanced-card{order:110}#schedule-html-card{order:120}#mqtt-card{order:130}#ota-card{order:140}#scheduleHtmlCss{max-width:none;min-height:220px;resize:vertical;font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace}</style>");
+  html += F("<style>#setupForm{display:flex;flex-direction:column}.card.narrow{width:300mm;max-width:100%;align-self:center}#setupForm>.setup-nav{order:0}#setupForm>.setup-actions-top{order:1}#smart-card{order:10}#delays-card{order:20}#no-water-card{order:25}#weather-card{order:30}#tank-card{order:40}#rain-card{order:50}#timezone-card{order:60}#pins-card{order:70}#i2c-card{order:80}#buttons-card{order:90}#display-card{order:100}#advanced-card{order:110}#schedule-html-card{order:120}#mqtt-card{order:130}#ota-card{order:140}#scheduleHtmlCss{max-width:none;min-height:220px;resize:vertical;font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace}.setup-card-save{display:flex;justify-content:flex-end;border-top:1px solid var(--setup-line);margin-top:18px;padding-top:14px}.setup-card-save .btn{min-width:160px}@media(max-width:760px){.setup-card-save .btn{width:100%}}</style>");
   html += F("<form id='setupForm' action='/configure' method='POST' novalidate>");
   html += F("<div class='setup-nav'><a href='#smart-card'>Smart Watering</a><a href='#delays-card'>Delays &amp; Pause</a><a href='#no-water-card'>No-Watering Periods</a><a href='#weather-card'>Forecast</a><a href='#tank-card'>Water &amp; Tank</a><a href='#rain-card'>Rain Inputs</a><a href='#timezone-card'>Timezone</a><a href='#pins-card'>GPIO</a><a href='#i2c-card'>I2C</a><a href='#buttons-card'>Buttons</a><a href='#display-card'>Display</a><a href='#advanced-card'>TFT Pins</a><a href='#schedule-html-card'>Schedule CSS</a><a href='#mqtt-card'>MQTT</a><a href='#ota-card'>Firmware</a></div>");
-  html += F("<div class='setup-actions-top'><button class='btn' type='submit' id='btn-save-setup'>Save Changes</button><a class='btn-alt' href='/'>Home</a><a class='btn-alt' href='https://numerik11.github.io/ESP32-Irrigation-Controller/web-flasher/?current=");
+  html += F("<div class='setup-actions-top'><button class='btn setup-save' type='submit' id='btn-save-setup'>Save Changes</button><a class='btn-alt' href='/'>Home</a><a class='btn-alt' href='https://numerik11.github.io/ESP32-Irrigation-Controller/web-flasher/?current=");
   html += kFirmwareVersion;
   html += F("' target='_blank' rel='noopener'>Web Flasher</a><a class='btn-alt' href='/update'>Browser OTA</a><button class='btn-alt' type='button' id='btn-clear-cooldown'>Clear After-Rain Delay</button><button class='btn btn-danger' type='button' onclick=\"if(confirm('Reboot controller now?'))fetch('/reboot',{method:'POST'})\">Reboot</button><span class='save-confirm' id='save-confirm'>Saved</span></div>");
 
@@ -8294,7 +8406,7 @@ void handleSetupPage() {
 
   flush();
   // Smart Watering
-  html += F("<div class='card narrow' id='smart-card'><details class='collapse'><summary>Smart Watering</summary><div class='collapse-body'><p class='card-intro'>Adjust scheduled and manual runtimes from weather and ground-moisture rules.</p>");
+  html += F("<div class='card narrow' id='smart-card'><details class='collapse'><summary>Smart Watering</summary><div class='collapse-body'><p class='card-intro'>Adjust scheduled and manual runtimes from weather and ground-moisture rules. Combined increases are capped at twice the programmed runtime.</p>");
   html += F("<div class='cols2 panel-split'>");
   html += F("<div>");
   html += F("<div class='subhead'>Runtime Rules</div><hr class='hr'>");
@@ -8311,6 +8423,14 @@ void handleSetupPage() {
 
   }
   html += F("</select><small>Forecast maximum is recommended for early-morning watering. If the selected forecast is unavailable, no temperature adjustment is applied.</small></div>");
+  html += F("<div class='row switchline'><label for='smartRunTime2TempEnabled'>Run Time 2 temperature rule</label><input id='smartRunTime2TempEnabled' type='checkbox' name='smartRunTime2TempEnabled' ");
+  html += (smartRunTime2TempEnabled ? "checked" : "");
+  html += F("><small>Only start the second scheduled run when the selected Temperature Basis is above the threshold. It uses the saved Run Time 2 without Smart Watering duration adjustments; rain and wet-soil skips still apply. A missing temperature skips Run Time 2.</small></div>");
+  html += F("<div class='row'><label for='smartRunTime2AboveTemp'>Run Time 2 above (<span data-temp-unit>");
+  html += temperatureUnitChar();
+  html += F("</span>)</label><input id='smartRunTime2AboveTemp' class='in-sm' required data-smart-temp type='number' step='0.1' name='smartRunTime2AboveTemp' value='");
+  html += String(temperatureForDisplay(smartRunTime2AboveTempC), 1);
+  html += F("'><small>Applies to all zones with Start 2 enabled when Smart Watering is on. The first run and manual watering are unaffected.</small></div>");
   html += F("<style>#smart-card .panel-split>div{min-width:0}.smart-scroll{overflow-x:auto}.smart-table{width:100%;border-collapse:collapse}.smart-table th,.smart-table td{padding:8px 6px;text-align:left;border-bottom:1px solid var(--border,#ddd)}.smart-table input{width:82px;min-width:65px}</style>");
   html += F("<div class='smart-scroll'><table class='smart-table'><thead><tr><th>Condition</th><th>Temperature (<span data-temp-unit>");
   html += temperatureUnitChar();
@@ -8346,11 +8466,11 @@ void handleSetupPage() {
   html += F("<div class='subhead'>Ground Moisture</div><hr class='hr'>");
   html += F("<div class='row switchline'><label>Enable Ground Moisture</label><input type='checkbox' name='moistureProbeEnabled' ");
   html += (moistureProbeEnabled ? "checked" : "");
-  html += F("><small>Wet soil can skip scheduled and manual starts</small></div>");
+  html += F("><small>Dry soil can add runtime; wet soil can shorten or skip scheduled and manual runs</small></div>");
   html += F("<div class='row'><label>Moisture Source</label><select name='moistureSource'>");
   html += F("<option value='probe'"); html += (!moistureUseMeteo ? " selected" : ""); html += F(">Physical soil moisture probe</option>");
   html += F("<option value='meteo'"); html += (moistureUseMeteo ? " selected" : ""); html += F(">Open-Meteo Soil Moisture (0-1 cm)</option>");
-  html += F("</select><small>Open-Meteo uses your forecast coordinates and automatic model selection. Modelled volumetric water content: 0.30 m3/m3 = 30%. Review the skip threshold for this source. GPIO and Dry/Wet calibration apply only to the physical probe.</small></div>");
+  html += F("</select><small>Open-Meteo uses your forecast coordinates. Its 0-1 cm water volume is scaled to wetness: 1% volume = 0% wet, 8% = 5%, 18% = 25%, 23% = 50%, 36% = 100%. The skip threshold uses wetness. GPIO and raw calibration apply only to the physical probe.</small></div>");
   #if defined(CONFIG_IDF_TARGET_ESP32)
     html += F("<div class='row'><label>Moisture Probe GPIO</label><input class='in-xs' type='number' min='-1' max='39' name='moisturePin' value='");
     html += String(moisturePin); html += F("'><small>ADC1 pin, ESP32 GPIO32-39, or -1 disabled</small></div>");
@@ -8360,17 +8480,20 @@ void handleSetupPage() {
     html += String(moisturePin); html += F("'><small>ADC pin, ESP32-S3 GPIO1-20, or -1 disabled</small></div>");
 
   #endif
-  html += F("<div class='row'><label>Current Moisture</label><div class='chip' id='moistureLiveRaw'>Raw: ");
-  if (setupMoistureRaw < 0) html += F("--");
+  html += F("<div class='row'><label>Current Moisture</label><div class='chip' id='moistureLiveRaw'>");
+  html += moistureUseMeteo ? F("Water volume: ") : F("Raw: ");
+  if (moistureUseMeteo) {
+    if (setupMeteoVolumePct < 0) html += F("--");
+    else { html += String(setupMeteoVolumePct); html += F("%"); }
+  } else if (setupMoistureRaw < 0) html += F("--");
   else html += String(setupMoistureRaw);
-  html += F("</div><div class='chip' id='moistureLivePct'>");
-  html += moistureUseMeteo ? F("Water volume: ") : F("Wet: ");
+  html += F("</div><div class='chip' id='moistureLivePct'>Wet: ");
 
   if (setupMoisturePct < 0) html += F("--");
   else { html += String(setupMoisturePct); html += F("%"); }
   html += F("</div><small id='moistureLiveHint'>");
   if (!moistureProbeEnabled) html += F("Enable ground moisture and save to start readings.");
-  else if (moistureUseMeteo) html += F("Open-Meteo 0-1 cm volumetric water content; unavailable readings do not trigger a skip.");
+  else if (moistureUseMeteo) html += F("Open-Meteo 0-1 cm volume: 8% = 5% wet, 18% = 25%, 23% = 50%, 36% = 100%. Unavailable readings do not trigger a skip.");
   else if (setupMoistureRaw < 0) html += F("No valid ADC reading. Check the GPIO and wiring.");
   else html += F("Use the raw value to set Dry and Wet calibration points.");
   html += F("</small></div>");
@@ -8380,9 +8503,12 @@ void handleSetupPage() {
   html += F("<div class='row'><label>Moisture Raw Wet</label><input class='in-sm' type='number' min='0' max='4095' name='moistureWetRaw' value='");
   html += String(moistureWetRaw);
   html += F("'><small>Raw ADC value measured in wet soil</small></div>");
-  html += F("<div class='row'><label>Moisture Skip Above (%)</label><input class='in-sm' type='number' min='0' max='100' name='moistureSkipPct' value='");
+  html += F("<div class='row'><label>Wet Soil Skip At (% wet)</label><input class='in-sm' type='number' min='0' max='100' name='moistureSkipPct' value='");
   html += String(moistureSkipThresholdPct);
-  html += F("'><small>Skip starts at or above this level. Open-Meteo uses volumetric water percentage.</small></div>");
+  html += F("'><small>At or above this wetness, Smart Watering skips the run. Open-Meteo's previous 70% default skip point is 60% on the new scale (about 26% water volume).</small></div>");
+  html += F("<div class='row'><label>Dry Soil Extra Runtime (%)</label><input class='in-sm' type='number' min='0' max='100' name='smartDryMoistureBonusPct' value='");
+  html += String(smartDryMoistureBonusPct);
+  html += F("'><small>At 0% wet, add up to this much time. The bonus fades to zero by 25% wet (or half the skip level when lower). Wetter soil then reduces runtime toward zero at the skip level. Dry and hot increases together cannot exceed twice the programmed runtime. Unavailable moisture leaves runtime unchanged.</small></div>");
   html += F("</div>");
   html += F("</div></div></details></div>");
 
@@ -8669,8 +8795,12 @@ void handleSetupPage() {
   html += String(MAX_ZONES);
   html += F(" zones supported.</small></div>");
   html += F("<div class='row switchline'><label>Run Mode</label>");
+#if defined(CARRIER_SINGLE_ZONE_ONLY) && CARRIER_SINGLE_ZONE_ONLY
+  html += F("<span>One zone at a time</span><small>Fixed for the mains-powered carrier.</small></div>");
+#else
   html += F("<label><input type='checkbox' name='runConcurrent' "); html += (runZonesConcurrent ? "checked" : "");
   html += F("> Run Zones Together</label><small>Unchecked = one at a time. Ensure the power supply can handle multiple valves before enabling concurrent operation.</small></div>");
+#endif
   html += F("<div class='grid'>");
   for (uint8_t i=0;i<MAX_ZONES;i++){
     html += F("<div class='row switchline'><label>Zone "); html += String(i+1);
@@ -8684,11 +8814,11 @@ void handleSetupPage() {
   html += F("<div class='row switchline'><label>City Water Relay GPIO</label><input class='in-xs' type='number' min='-1' max='"); html += String(uiMaxGpio); html += F("' name='mainsPin' value='");
   html += String(mainsPin); html += F("'><label class='chip'><input type='checkbox' name='mainsPinLow' ");
   html += (mainsGpioActiveLow ? "checked" : "");
-  html += F("><span>LOW = ON</span></label><small>-1 disables. City water relay. Use a check/backflow prevention device.</small></div>");
+  html += F("><span>LOW = ON</span></label><small>-1 disables mains and frees onboard relay 5 for zone 5. City water relay. Use a check/backflow prevention device.</small></div>");
   html += F("<div class='row switchline'><label>Tank Relay GPIO</label><input class='in-xs' type='number' min='-1' max='"); html += String(uiMaxGpio); html += F("' name='tankPin' value='");
   html += String(tankPin); html += F("'><label class='chip'><input type='checkbox' name='tankPinLow' ");
   html += (tankGpioActiveLow ? "checked" : "");
-  html += F("><span>LOW = ON</span></label><small>-1 disables. Tank pump/source relay output.</small></div>");
+  html += F("><span>LOW = ON</span></label><small>-1 disables tank output and frees onboard relay 6 for zone 6.</small></div>");
   html += F("<div class='row switchline'><label>Power Supply Relay GPIO</label><input class='in-xs' type='number' min='-1' max='"); html += String(uiMaxGpio); html += F("' name='powerSupplyPin' value='");
   html += String(powerSupplyPin); html += F("'><label class='chip'><input type='checkbox' name='powerSupplyPinLow' ");
   html += (powerSupplyActiveLow ? "checked" : "");
@@ -8779,7 +8909,8 @@ void handleSetupPage() {
   // quick-actions + timezone JS
   html += F("<script>");
   // Merge related sections without changing control names, IDs or form ownership.
-  html += F("[['smart-card','Watering & Delays',['delays-card']],['tank-card','Water & Rain',['rain-card']],['weather-card','Forecast & Time',['timezone-card']],['pins-card','Hardware & Buttons',['i2c-card','buttons-card']],['display-card','Display & TFT Pins',['advanced-card']]].forEach(([id,title,children])=>{const parent=document.getElementById(id);if(!parent)return;parent.querySelector('summary').textContent=title;const body=parent.querySelector('.collapse-body');children.forEach(childId=>{const child=document.getElementById(childId);if(!child)return;const heading=document.createElement('h3');heading.textContent=child.querySelector('summary').textContent;const content=child.querySelector('.collapse-body');const section=document.createElement('section');section.id=childId;section.className='setup-merged';if(child.hasAttribute('data-tft-only'))section.setAttribute('data-tft-only','');section.append(heading);while(content.firstChild)section.append(content.firstChild);body.append(section);child.remove();document.querySelector('.setup-nav a[href=\\\"#'+childId+'\\\"]')?.remove();});const link=document.querySelector('.setup-nav a[href=\\\"#'+id+'\\\"]');if(link)link.textContent=title;});");
+  html += F("[['smart-card','Watering & Delays',['delays-card']],['tank-card','Water & Rain',['rain-card']],['weather-card','Forecast & Timezone',['timezone-card']],['pins-card','Hardware & Buttons',['i2c-card','buttons-card']],['display-card','Display & TFT Pins',['advanced-card']]].forEach(([id,title,children])=>{const parent=document.getElementById(id);if(!parent)return;parent.querySelector('summary').textContent=title;const body=parent.querySelector('.collapse-body');children.forEach(childId=>{const child=document.getElementById(childId);if(!child)return;const heading=document.createElement('h3');heading.textContent=child.querySelector('summary').textContent;const content=child.querySelector('.collapse-body');const section=document.createElement('section');section.id=childId;section.className='setup-merged';if(child.hasAttribute('data-tft-only'))section.setAttribute('data-tft-only','');section.append(heading);while(content.firstChild)section.append(content.firstChild);body.append(section);child.remove();document.querySelector('.setup-nav a[href=\\\"#'+childId+'\\\"]')?.remove();});const link=document.querySelector('.setup-nav a[href=\\\"#'+id+'\\\"]');if(link)link.textContent=title;});");
+  html += F("document.querySelectorAll('#setupForm>.card.narrow').forEach(card=>{const body=card.querySelector('.collapse-body');if(!body)return;const actions=document.createElement('div');actions.className='setup-card-save';const button=document.createElement('button');button.className='btn setup-save';button.type='submit';button.textContent='Save Changes';actions.append(button);body.append(actions);});");
   html += F("function revealSetupSection(){const id=location.hash.slice(1);const target=document.getElementById(id);if(!target||!target.closest('#setupForm'))return;let node=target;while(node){if(node.tagName==='DETAILS')node.open=true;node=node.parentElement;}const details=target.querySelector('details');if(details)details.open=true;target.scrollIntoView({block:'start'});}document.querySelector('.setup-nav').addEventListener('click',event=>{const link=event.target.closest('a');if(!link)return;event.preventDefault();history.replaceState(null,'',link.hash);revealSetupSection();});window.addEventListener('hashchange',revealSetupSection);if(location.hash)revealSetupSection();");
   html += F("async function post(path, body){try{await fetch(path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});}catch(e){console.error(e)}}");
   html += F("const g=id=>document.getElementById(id);");
@@ -8817,7 +8948,7 @@ void handleSetupPage() {
   html += F("setTimeout(()=>{r.remove();},520);}");
   html += F("document.querySelectorAll('.btn,.btn-alt').forEach(el=>{el.addEventListener('pointerdown',addRipple);});");
   html += F("const savedUrl=new URL(location.href);if(savedUrl.searchParams.get('saved')==='1'){savedUrl.searchParams.delete('saved');history.replaceState(null,'',savedUrl);const c=g('save-confirm');if(c){c.classList.add('show');setTimeout(()=>c.classList.remove('show'),3500);}}");
-  html += F("g('setupForm')?.addEventListener('submit',()=>{setupSaving=true;clearTimeout(setupStatusTimer);if(setupStatusController)setupStatusController.abort();const b=g('btn-save-setup');if(b){b.textContent='Saving...';setTimeout(()=>{b.disabled=true;},0);}});");
+  html += F("g('setupForm')?.addEventListener('submit',()=>{setupSaving=true;clearTimeout(setupStatusTimer);if(setupStatusController)setupStatusController.abort();document.querySelectorAll('#setupForm .setup-save').forEach(b=>{b.textContent='Saving...';setTimeout(()=>{b.disabled=true;},0);});});");
   html += F("g('btn-toggle-backlight')?.addEventListener('click',()=>post('/toggleBacklight','x=1'));");
   html += F("g('btn-clear-cooldown')?.addEventListener('click',async()=>{const b=g('btn-clear-cooldown');const old=b?b.textContent:'';if(b){b.disabled=true;b.textContent='Clearing...';}try{await post('/clear_cooldown','x=1');if(b)b.textContent='After-Rain Delay Cleared';setTimeout(()=>location.reload(),350);}catch(e){console.error(e);if(b){b.disabled=false;b.textContent='Clear Failed';setTimeout(()=>{b.textContent=old;},1500);}}});");
   html += F("g('btn-pause-24')?.addEventListener('click',()=>post('/pause','sec=86400'));");
@@ -8850,7 +8981,7 @@ async function refreshSetupStatus(){
   if(!setupSaving) setupStatusTimer=setTimeout(refreshSetupStatus,5000);
 }
 window.addEventListener('pagehide',()=>{setupSaving=true;clearTimeout(setupStatusTimer);setupStatusController?.abort();});
-window.addEventListener('pageshow',e=>{if(e.persisted){setupSaving=false;const b=g('btn-save-setup');if(b){b.disabled=false;b.textContent='Save Changes';}refreshSetupStatus();}});
+window.addEventListener('pageshow',e=>{if(e.persisted){setupSaving=false;document.querySelectorAll('#setupForm .setup-save').forEach(b=>{b.disabled=false;b.textContent='Save Changes';});refreshSetupStatus();}});
 )SETUPSTATUS");
 
   html += F("async function loadTftStatus(){");
@@ -8869,12 +9000,12 @@ window.addEventListener('pageshow',e=>{if(e.persisted){setupSaving=false;const b
   html += F("  const rawEl=g('moistureLiveRaw'); const pctEl=g('moistureLivePct'); const hint=g('moistureLiveHint');");
   html += F("  if(!rawEl&&!pctEl&&!hint) return;");
   html += F("  try{const st=await fetchSetupStatus(); if(!st)return;");
-  html += F("    const en=!!st.moistureEnabled; const raw=(typeof st.moistureRaw==='number')?st.moistureRaw:-1; const pct=(typeof st.moisturePct==='number')?st.moisturePct:-1;");
-  html += F("    if(rawEl) rawEl.textContent='Raw: '+(en&&raw>=0?raw:'--');");
-  html += F("    if(pctEl) pctEl.textContent=(st.moistureSource==='meteo'?'Water volume: ':'Wet: ')+(en&&pct>=0?(Math.round(pct)+'%'):'--');");
+  html += F("    const en=!!st.moistureEnabled; const raw=(typeof st.moistureRaw==='number')?st.moistureRaw:-1; const pct=(typeof st.moisturePct==='number')?st.moisturePct:-1; const volume=(typeof st.moistureVolumePct==='number')?st.moistureVolumePct:-1; const meteo=st.moistureSource==='meteo';");
+  html += F("    if(rawEl) rawEl.textContent=meteo?('Water volume: '+(en&&volume>=0?Math.round(volume)+'%':'--')):('Raw: '+(en&&raw>=0?raw:'--'));");
+  html += F("    if(pctEl) pctEl.textContent='Wet: '+(en&&pct>=0?(Math.round(pct)+'%'):'--');");
   html += F("    if(hint){");
   html += F("      if(!en) hint.textContent='Enable ground moisture and save to start readings.';");
-  html += F("      else if(st.moistureSource==='meteo') hint.textContent=pct<0?'Open-Meteo soil moisture unavailable. Skip inactive.':'Open-Meteo 0-1 cm volumetric water content.'+(st.moistureSkip?' Skip is active.':'');");
+  html += F("      else if(meteo) hint.textContent=pct<0?'Open-Meteo soil moisture unavailable. Skip inactive.':'Open-Meteo 0-1 cm volume: 8% = 5% wet, 18% = 25%, 23% = 50%, 36% = 100%.'+(st.moistureSkip?' Skip is active.':'');");
   html += F("      else if(raw<0) hint.textContent='No valid ADC reading. Check the GPIO and wiring.';");
   html += F("      else hint.textContent='Use the raw value to set Dry and Wet calibration points.'+(st.moistureSkip?' Skip is active.':'');");
   html += F("    }");
@@ -9117,6 +9248,7 @@ static String scheduleTimeRange(int zone, int slot, const struct tm& today) {
   char clock[16];
   strftime(clock, sizeof(clock), "%H:%M", &start);
   String result(clock);
+  if (!smartRunTime2Allowed(slot)) return result + F(" &mdash; skipped (temperature threshold)");
   const unsigned long duration = smartWateringDurationForSlot(zone, slot);
   if (duration == 0) return result + F(" &mdash; skipped (Smart Watering)");
   const time_t finish = begin + duration;
@@ -9746,6 +9878,9 @@ void loadConfig() {
   if (f.available()) { if ((s = _safeReadLine(f)).length()) rainCooldownMin     = s.toInt(); }
   if (f.available()) { if ((s = _safeReadLine(f)).length()) rainThreshold24h_mm = s.toInt(); }
   if (f.available()) { if ((s = _safeReadLine(f)).length()) runZonesConcurrent  = (s.toInt() == 1); }
+#if defined(CARRIER_SINGLE_ZONE_ONLY) && CARRIER_SINGLE_ZONE_ONLY
+  runZonesConcurrent = false;
+#endif
 
   if (f.available()) { if ((s = _safeReadLine(f)).length()) mqttEnabled = (s.toInt() == 1); }
   if (f.available()) { if ((s = _safeReadLine(f)).length()) mqttBroker  = s; }
@@ -9772,7 +9907,7 @@ void loadConfig() {
   tankGpioActiveLow  = gpioActiveLow;
 
   // Read the rest of the file so older configs can safely skip the new per-pin polarity block.
-  String tail[64 + 5 + 4 * MAX_ZONES]; // legacy tail plus v2.9 global and per-zone settings
+  String tail[68 + 7 + 4 * MAX_ZONES]; // legacy tail plus v2.9, Run Time 2, and moisture settings
   int tailCount = 0;
   while (f.available() && tailCount < (int)(sizeof(tail) / sizeof(tail[0]))) {
     tail[tailCount++] = _safeReadLine(f);
@@ -9933,6 +10068,21 @@ void loadConfig() {
       noWaterEnabled[i] = enabled; noWaterDays[i] = mask; noWaterStart[i] = start; noWaterEnd[i] = end;
     }
   }
+  if (nextTail(s) && s.length()) smartRunTime2TempEnabled = (s.toInt() == 1);
+  if (nextTail(s) && s.length()) {
+    float v = s.toFloat();
+    if (v >= -30.0f && v <= 60.0f) smartRunTime2AboveTempC = v;
+  }
+  const bool meteoSkipScaleV2 = nextTail(s) && s == "meteoSkipScale:2";
+  if (nextTail(s) && s.length()) {
+    char* end = nullptr;
+    long v = strtol(s.c_str(), &end, 10);
+    if (end && *end == '\0' && v >= 0 && v <= 100) smartDryMoistureBonusPct = (int)v;
+  }
+  // 70% on the former linear scale first skipped at 26% water volume;
+  // 60% on the current scale starts at the same water volume.
+  const bool migrateMeteoSkip = !meteoSkipScaleV2 && moistureUseMeteo && moistureSkipThresholdPct == 70;
+  if (migrateMeteoSkip) moistureSkipThresholdPct = 60;
   smartRuleState=-1;
 
 
@@ -9947,6 +10097,7 @@ void loadConfig() {
   // Derive hours from minutes (for UI & cooldown logic)
   if (rainCooldownMin < 0) rainCooldownMin = 0;
   rainCooldownHours = (uint8_t)(rainCooldownMin / 60);
+  if (migrateMeteoSkip) saveConfig();
 }
 
 void saveConfig() {
@@ -10101,6 +10252,10 @@ void saveConfig() {
   for (int i = 0; i < NO_WATER_PERIODS; ++i) {
     f.printf("nw:%d,%d,%d,%d\n", noWaterEnabled[i] ? 1 : 0, noWaterDays[i], noWaterStart[i], noWaterEnd[i]);
   }
+  f.println(smartRunTime2TempEnabled ? 1 : 0);
+  f.println(String(smartRunTime2AboveTempC, 2));
+  f.println("meteoSkipScale:2");
+  f.println(smartDryMoistureBonusPct);
 
   f.close();
 }
@@ -10177,9 +10332,11 @@ void handleConfigure() {
   const char* pctFields[]={"smartCoolPct","smartHotPct","smartVeryHotPct","smartLightRainPct"};
   for (const char* name : pctFields) smartValid &= validSmartNumber(name,-100,300,true);
   smartValid &= validSmartNumber("smartTempBasis",0,2,true);
+  smartValid &= validSmartNumber("smartRunTime2AboveTemp",smartF ? -22 : -30,smartF ? 140 : 60,false);
   smartValid &= validSmartNumber("smartMinimumMin",0,1440,true);
   smartValid &= validSmartNumber("smartMaximumIncreasePct",0,1500,true);
   smartValid &= validSmartNumber("smartSeasonalPct",0,200,true);
+  smartValid &= validSmartNumber("smartDryMoistureBonusPct",0,100,true);
   smartValid &= validSmartNumber("smartHysteresis",0,smartF ? 18 : 10,false);
   smartValid &= validSmartNumber("smartActualRainMm",0,200,false);
   smartValid &= validSmartNumber("smartForecastRainMm",0,200,false);
@@ -10314,12 +10471,17 @@ void handleConfigure() {
 
   // Run mode (sequential vs concurrent)
   runZonesConcurrent = server.hasArg("runConcurrent");
+#if defined(CARRIER_SINGLE_ZONE_ONLY) && CARRIER_SINGLE_ZONE_ONLY
+  runZonesConcurrent = false;
+#endif
   smartWateringEnabled = server.hasArg("smartWatering");
+  smartRunTime2TempEnabled = server.hasArg("smartRunTime2TempEnabled");
   if (server.hasArg("smartTempBasis")) smartTempBasis=server.arg("smartTempBasis").toInt();
   if (server.hasArg("smartMinimumMin")) smartMinimumMin=server.arg("smartMinimumMin").toInt();
   if (server.hasArg("smartMaximumIncreasePct")) smartMaximumIncreasePct=server.arg("smartMaximumIncreasePct").toInt();
   if (server.hasArg("smartHysteresis")) smartHysteresisC=server.arg("smartHysteresis").toFloat();
   if (server.hasArg("smartSeasonalPct")) smartSeasonalPct=server.arg("smartSeasonalPct").toInt();
+  if (server.hasArg("smartDryMoistureBonusPct")) smartDryMoistureBonusPct=server.arg("smartDryMoistureBonusPct").toInt();
   if (server.hasArg("smartHysteresis") && (server.hasArg("tempUnit") ? server.arg("tempUnit")=="F" : tempUseFahrenheit)) smartHysteresisC *= 5.0f/9.0f;
   for (int z=0; z<MAX_ZONES; ++z) {
     if (server.hasArg("smartZoneMode"+String(z))) smartZoneMode[z]=server.arg("smartZoneMode"+String(z)).toInt();
@@ -10336,6 +10498,8 @@ void handleConfigure() {
   auto submittedTempToC = [&](float value) -> float {
     return submittedFahrenheit ? (value - 32.0f) * 5.0f / 9.0f : value;
   };
+  if (server.hasArg("smartRunTime2AboveTemp"))
+    smartRunTime2AboveTempC = submittedTempToC(server.arg("smartRunTime2AboveTemp").toFloat());
   float coolTemp = server.hasArg("smartCoolTemp") ? submittedTempToC(server.arg("smartCoolTemp").toFloat()) : smartCoolTempC;
   float hotTemp = server.hasArg("smartHotTemp") ? submittedTempToC(server.arg("smartHotTemp").toFloat()) : smartHotTempC;
   float veryHotTemp = server.hasArg("smartVeryHotTemp") ? submittedTempToC(server.arg("smartVeryHotTemp").toFloat()) : smartVeryHotTempC;
